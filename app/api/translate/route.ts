@@ -1,51 +1,293 @@
+import { NextRequest, NextResponse } from "next/server";
+
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
+type TranslateRequestBody = {
+  url?: string;
+  chapterUrl?: string;
+};
+
+type GeminiInlinePart = {
+  inlineData: {
+    mimeType: string;
+    data: string;
+  };
+};
+
 function extractChapterImages(html: string, baseUrl: string): string[] {
   const candidates = new Set<string>();
 
-  // 1) البحث في سمات الصور (src, data-url, data-src, data-original)
-  const attrMatches = [
-    ...html.matchAll(
-      /(?:data-url|data-src|data-original|src)=["']([^"']*(?:pstatic\.net|webtoon)[^"']*\.(?:jpg|jpeg|png|webp)[^"']*)["']/gi
-    ),
-  ];
-  for (const m of attrMatches) {
-    if (m[1]) candidates.add(m[1].replace(/\\u002F/g, "/").replace(/\\\//g, "/"));
+  const attrPattern =
+    /(?:data-url|data-src|data-original|src)=["']([^"']*(?:pstatic\.net|webtoon)[^"']*\.(?:jpg|jpeg|png|webp)[^"']*)["']/gi;
+  for (const match of html.matchAll(attrPattern)) {
+    const raw = match[1];
+    if (raw) {
+      candidates.add(raw.replace(/\\u002F/g, "/").replace(/\\\//g, "/"));
+    }
   }
 
-  // 2) البحث عن روابط الصور داخل النصوص أو JSON في الصفحة
-  const rawUrlMatches = [
-    ...html.matchAll(
-      /https?:\/\/[^"'\s<>\\]*(?:pstatic\.net|webtoon)[^"'\s<>\\]*\.(?:jpg|jpeg|png|webp)[^"'\s<>\\]*/gi
-    ),
-  ];
-  for (const m of rawUrlMatches) {
-    if (m[0]) candidates.add(m[0]);
+  const urlPattern =
+    /https?:\/\/[^"'\s<>\\]*(?:pstatic\.net|webtoon)[^"'\s<>\\]*\.(?:jpg|jpeg|png|webp)[^"'\s<>\\]*/gi;
+  for (const match of html.matchAll(urlPattern)) {
+    const raw = match[0];
+    if (raw) {
+      candidates.add(raw.replace(/\\u002F/g, "/").replace(/\\\//g, "/"));
+    }
   }
 
-  const cleanUrls: string[] = [];
+  const results: string[] = [];
   const seen = new Set<string>();
 
-  for (const raw of candidates) {
-    const trimmed = raw.trim().replace(/&amp;/g, "&");
+  for (const item of candidates) {
+    const cleaned = item.trim().replace(/&amp;/g, "&");
     try {
-      const resolved = new URL(trimmed, baseUrl).toString();
-      const lower = resolved.toLowerCase();
+      const resolvedUrl = new URL(cleaned, baseUrl).toString();
+      const lower = resolvedUrl.toLowerCase();
 
-      const isBlocked =
+      const excluded =
         lower.includes("thumb") ||
         lower.includes("profile") ||
         lower.includes("icon") ||
         lower.includes("logo") ||
         lower.includes("banner") ||
-        lower.includes("badge");
+        lower.includes("badge") ||
+        lower.includes("ad_");
 
-      if (!isBlocked && !seen.has(resolved)) {
-        seen.add(resolved);
-        cleanUrls.push(resolved);
+      if (!excluded && !seen.has(resolvedUrl)) {
+        seen.add(resolvedUrl);
+        results.push(resolvedUrl);
       }
     } catch {
       // تجاهل الروابط غير الصالحة
     }
   }
 
-  return cleanUrls.slice(0, 8);
+  return results.slice(0, 6);
+}
+
+async function fetchImagePart(
+  imageUrl: string,
+  refererUrl: string
+): Promise<GeminiInlinePart | null> {
+  try {
+    const response = await fetch(imageUrl, {
+      headers: {
+        Referer: refererUrl,
+        "User-Agent":
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+      },
+      cache: "no-store",
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    const headerType = response.headers.get("content-type") || "image/jpeg";
+    const mimeType = headerType.split(";")[0].trim() || "image/jpeg";
+
+    if (!mimeType.startsWith("image/")) {
+      return null;
+    }
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength === 0 || buffer.byteLength > 8 * 1024 * 1024) {
+      return null;
+    }
+
+    return {
+      inlineData: {
+        mimeType,
+        data: buffer.toString("base64"),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      return NextResponse.json(
+        {
+          error:
+            "تعذرت الترجمة. تحققي من مفتاح Gemini (المتغير GEMINI_API_KEY غير مضبوط).",
+        },
+        { status: 400 }
+      );
+    }
+
+    let body: TranslateRequestBody;
+    try {
+      body = (await req.json()) as TranslateRequestBody;
+    } catch {
+      return NextResponse.json(
+        { error: "تعذر قراءة بيانات الطلب المرسلة." },
+        { status: 400 }
+      );
+    }
+
+    const rawChapterUrl = (body.url ?? body.chapterUrl ?? "").trim();
+    if (!rawChapterUrl) {
+      return NextResponse.json(
+        { error: "يرجى إدخال رابط الفصل أولاً." },
+        { status: 400 }
+      );
+    }
+
+    let chapterUrl: URL;
+    try {
+      chapterUrl = new URL(rawChapterUrl);
+      if (chapterUrl.protocol !== "http:" && chapterUrl.protocol !== "https:") {
+        return NextResponse.json(
+          { error: "يجب أن يبدأ رابط الفصل بـ http:// أو https://." },
+          { status: 400 }
+        );
+      }
+    } catch {
+      return NextResponse.json(
+        { error: "رابط الفصل غير صالح." },
+        { status: 400 }
+      );
+    }
+
+    const pageResponse = await fetch(chapterUrl.toString(), {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+      cache: "no-store",
+    });
+
+    if (!pageResponse.ok) {
+      return NextResponse.json(
+        {
+          error: `تعذر فتح صفحة الفصل (رمز الحالة ${pageResponse.status}).`,
+        },
+        { status: 502 }
+      );
+    }
+
+    const html = await pageResponse.text();
+    const imageUrls = extractChapterImages(html, chapterUrl.toString());
+
+    if (imageUrls.length === 0) {
+      return NextResponse.json(
+        {
+          error:
+            "لم يتم العثور على صور للفصل في هذا الرابط. تأكدي أنه رابط فصل مباشر وليس صفحة السلسلة الرئيسية.",
+        },
+        { status: 404 }
+      );
+    }
+
+    const loadedParts = await Promise.all(
+      imageUrls.map((imgUrl) => fetchImagePart(imgUrl, chapterUrl.toString()))
+    );
+    const imageParts = loadedParts.filter(
+      (part): part is GeminiInlinePart => part !== null
+    );
+
+    if (imageParts.length === 0) {
+      return NextResponse.json(
+        { error: "تعذر تحميل صور الفصل من المصدر." },
+        { status: 502 }
+      );
+    }
+
+    const prompt =
+      "استخرج جميع الحوارات والنصوص الإنجليزية الظاهرة في صور المانهوا وترجمها إلى اللغة العربية بأسلوب واضح وسلس، واذكر رقم كل صورة متبوعًا بترجمتها.";
+
+    const geminiResponse = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+        apiKey
+      )}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [{ text: prompt }, ...imageParts],
+            },
+          ],
+        }),
+        cache: "no-store",
+      }
+    );
+
+    const geminiPayload = await geminiResponse.json().catch(() => null);
+
+    if (!geminiResponse.ok) {
+      const apiErrorMessage: string =
+        typeof geminiPayload?.error?.message === "string"
+          ? geminiPayload.error.message
+          : "رفضت خدمة Gemini الطلب.";
+
+      if (geminiResponse.status === 401 || geminiResponse.status === 403) {
+        return NextResponse.json(
+          {
+            error: `تعذرت الترجمة. تحققي من مفتاح Gemini (${apiErrorMessage}).`,
+          },
+          { status: 401 }
+        );
+      }
+
+      if (geminiResponse.status === 429) {
+        return NextResponse.json(
+          {
+            error:
+              "تم تجاوز حد الاستخدام المسموح لمفتاح Gemini مؤقتًا. حاولي مرة أخرى بعد قليل.",
+          },
+          { status: 429 }
+        );
+      }
+
+      return NextResponse.json(
+        {
+          error: `خطأ من خدمة Gemini (${geminiResponse.status}): ${apiErrorMessage}`,
+        },
+        { status: 502 }
+      );
+    }
+
+    const parts = geminiPayload?.candidates?.[0]?.content?.parts;
+    const translatedText = Array.isArray(parts)
+      ? parts
+          .map((p: { text?: unknown }) =>
+            typeof p?.text === "string" ? p.text : ""
+          )
+          .join("\n")
+          .trim()
+      : "";
+
+    if (!translatedText) {
+      return NextResponse.json(
+        { error: "لم يُعد Gemini نصًا مترجمًا لهذا الفصل." },
+        { status: 502 }
+      );
+    }
+
+    return NextResponse.json(
+      {
+        translation: translatedText,
+        imagesCount: imageParts.length,
+      },
+      { status: 200 }
+    );
+  } catch (error) {
+    const details =
+      error instanceof Error ? error.message : "خطأ غير متوقع في الخادم.";
+    console.error("Error in POST /api/translate:", error);
+    return NextResponse.json(
+      { error: `حدث خطأ داخلي في الخادم: ${details}` },
+      { status: 500 }
+    );
+  }
 }
