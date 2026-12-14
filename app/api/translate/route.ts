@@ -5,6 +5,12 @@ import sharp from "sharp";
 export const maxDuration = 60;
 
 const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const FALLBACK_MODELS = [
+  MODEL_PRIMARY,
+  "gemini-2.5-flash",
+  "gemini-2.0-flash",
+].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
+
 const MAX_CHAPTER_PANELS = 12;
 const GEMINI_TIMEOUT_MS = 15000;
 const IMAGE_TIMEOUT_MS = 6500;
@@ -12,7 +18,7 @@ const IMAGE_TIMEOUT_MS = 6500;
 interface AssistantKey {
   id: string;
   apiKey: string;
-  model: string;
+  models: string[];
   cooldownUntil: number;
   inFlight: number;
 }
@@ -92,7 +98,9 @@ function getAssistantPool(): AssistantKey[] {
     globalForWisal.__wisalAssistants &&
     globalForWisal.__wisalAssistants.length === uniqueKeys.length &&
     globalForWisal.__wisalAssistants.every(
-      (a, idx) => a.apiKey === uniqueKeys[idx] && a.model === MODEL_PRIMARY
+      (a, idx) =>
+        a.apiKey === uniqueKeys[idx] &&
+        JSON.stringify(a.models) === JSON.stringify(FALLBACK_MODELS)
     )
   ) {
     return globalForWisal.__wisalAssistants;
@@ -101,7 +109,7 @@ function getAssistantPool(): AssistantKey[] {
   const built: AssistantKey[] = uniqueKeys.map((apiKey, idx) => ({
     id: `assistant-${idx + 1}`,
     apiKey,
-    model: MODEL_PRIMARY,
+    models: [...FALLBACK_MODELS],
     cooldownUntil: 0,
     inFlight: 0,
   }));
@@ -295,44 +303,59 @@ async function callGeminiOnAssistant(
   assistant: AssistantKey,
   parts: Array<Record<string, unknown>>
 ): Promise<{ ok: boolean; status: number; text: string; errorMsg?: string }> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${assistant.model}:generateContent?key=${assistant.apiKey}`;
   assistant.inFlight += 1;
+  let lastErrorMsg = "فشل طلب الترجمة";
+  let lastStatus = 502;
 
   try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts }],
-      }),
-      signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-    });
+    for (const modelName of assistant.models) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${assistant.apiKey}`;
+      try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts }],
+          }),
+          signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+        });
 
-    const data = await response.json().catch(() => ({}));
+        const data = await response.json().catch(() => ({}));
+        lastStatus = response.status;
 
-    if (!response.ok) {
-      return {
-        ok: false,
-        status: response.status,
-        text: "",
-        errorMsg:
-          data?.error?.message || `فشل طلب الترجمة (${response.status})`,
-      };
+        if (response.ok) {
+          const text =
+            data?.candidates?.[0]?.content?.parts
+              ?.map((p: { text?: string }) => p?.text || "")
+              .join("\n")
+              .trim() || "";
+          return { ok: true, status: response.status, text };
+        }
+
+        lastErrorMsg =
+          data?.error?.message || `فشل طلب الترجمة (${response.status})`;
+
+        if (response.status === 404) {
+          continue;
+        }
+
+        return {
+          ok: false,
+          status: response.status,
+          text: "",
+          errorMsg: lastErrorMsg,
+        };
+      } catch {
+        lastStatus = 504;
+        lastErrorMsg = "انتهت مهلة الاتصال بالمساعد الذكي";
+      }
     }
 
-    const text =
-      data?.candidates?.[0]?.content?.parts
-        ?.map((p: { text?: string }) => p?.text || "")
-        .join("\n")
-        .trim() || "";
-
-    return { ok: true, status: response.status, text };
-  } catch {
     return {
       ok: false,
-      status: 504,
+      status: lastStatus,
       text: "",
-      errorMsg: "انتهت مهلة الاتصال بالمساعد الذكي",
+      errorMsg: lastErrorMsg,
     };
   } finally {
     assistant.inFlight = Math.max(0, assistant.inFlight - 1);
@@ -366,7 +389,7 @@ async function callMultiAssistantSmart(
       continue;
     }
 
-    if (res.status >= 500) {
+    if (res.status >= 500 || res.status === 504) {
       assistant.cooldownUntil = Date.now() + 600;
       await new Promise((r) => setTimeout(r, 80));
       continue;
@@ -811,7 +834,7 @@ async function scanAndTranslatePanel(
   panelNumber: number,
   sourceTitle: string,
   prevContextSnippet: string
-): Promise<TranslatedPanel> {
+): Promise<{ panel: TranslatedPanel; lastError?: string }> {
   const contextLine = prevContextSnippet
     ? `\nالسياق السابق: "${prevContextSnippet}"`
     : "";
@@ -822,6 +845,7 @@ async function scanAndTranslatePanel(
 إذا لا يوجد نص أعد [].`;
 
   let bubbles: BubbleItem[] = [];
+  let lastError: string | undefined;
 
   for (let pass = 0; pass < 2; pass++) {
     try {
@@ -836,17 +860,24 @@ async function scanAndTranslatePanel(
       ]);
 
       bubbles = parseBubblesFromScanJson(geminiRaw);
-      if (bubbles.length > 0) break;
-    } catch {
-      // retry once if needed
+      if (bubbles.length > 0) {
+        lastError = undefined;
+        break;
+      }
+    } catch (err) {
+      lastError =
+        err instanceof Error ? err.message : "فشل طلب الترجمة من المساعد الذكي";
     }
   }
 
   return {
-    panelNumber,
-    image: displayImage,
-    captions: bubbles.map((b) => b.arabic),
-    bubbles,
+    panel: {
+      panelNumber,
+      image: displayImage,
+      captions: bubbles.map((b) => b.arabic),
+      bubbles,
+    },
+    lastError,
   };
 }
 
@@ -904,6 +935,10 @@ export async function POST(req: NextRequest) {
       cached.panels.length > 0 &&
       hasAnyTranslatedBubble(cached.panels)
     ) {
+      const cachedCount = cached.panels.reduce(
+        (acc, p) => acc + p.bubbles.length,
+        0
+      );
       return NextResponse.json(
         {
           title: cached.title,
@@ -911,6 +946,7 @@ export async function POST(req: NextRequest) {
           sourceDomain: cached.sourceDomain || sourceDomain,
           nextChapterUrl: cached.nextChapterUrl,
           translation: buildPanelsSummarySafe(cached.panels),
+          translationNote: `تمت ترجمة ${cachedCount} نص`,
           images: cached.panels.map((p) => p.image),
           panels: cached.panels,
         },
@@ -1048,6 +1084,7 @@ export async function POST(req: NextRequest) {
     const CONCURRENCY = Math.min(Math.max(pool.length, 1), 2);
     const translatedPanels: TranslatedPanel[] = [];
     let lastContextSnippet = "";
+    let lastProviderError: string | undefined;
 
     for (let i = 0; i < preparedPanels.length; i += CONCURRENCY) {
       const chunk = preparedPanels.slice(i, i + CONCURRENCY);
@@ -1064,26 +1101,40 @@ export async function POST(req: NextRequest) {
               pageTitle,
               chunkContext
             );
-          } catch {
+          } catch (err) {
             return {
-              panelNumber: p.panelNumber,
-              image: p.displayImage,
-              captions: [],
-              bubbles: [],
+              panel: {
+                panelNumber: p.panelNumber,
+                image: p.displayImage,
+                captions: [],
+                bubbles: [],
+              },
+              lastError:
+                err instanceof Error ? err.message : "حدث خطأ أثناء الترجمة",
             };
           }
         })
       );
 
-      translatedPanels.push(...chunkResults);
+      for (const item of chunkResults) {
+        translatedPanels.push(item.panel);
+        if (item.lastError) {
+          lastProviderError = item.lastError;
+        }
+      }
 
       const latestCaptions = chunkResults
-        .flatMap((r) => r.captions)
+        .flatMap((r) => r.panel.captions)
         .filter(Boolean);
       if (latestCaptions.length > 0) {
         lastContextSnippet = latestCaptions.slice(-2).join(" / ").slice(0, 140);
       }
     }
+
+    const translatedCount = translatedPanels.reduce(
+      (acc, p) => acc + p.bubbles.length,
+      0
+    );
 
     if (hasAnyTranslatedBubble(translatedPanels)) {
       chapterCache.set(targetUrl, {
@@ -1105,6 +1156,12 @@ export async function POST(req: NextRequest) {
         sourceDomain,
         nextChapterUrl,
         translation: buildPanelsSummarySafe(translatedPanels),
+        translationNote:
+          translatedCount > 0
+            ? `تمت ترجمة ${translatedCount} نص`
+            : lastProviderError
+            ? `تعذر إتمام الترجمة: ${lastProviderError}`
+            : "لم ترجع أي فقاعات مترجمة — تأكدي من صلاحية مفاتيح Gemini في Railway",
         images: translatedPanels.map((p) => p.image),
         panels: translatedPanels,
       },
