@@ -6,7 +6,7 @@ export const maxDuration = 60;
 
 const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const MAX_CHAPTER_PANELS = 12;
-const GEMINI_TIMEOUT_MS = 13000;
+const GEMINI_TIMEOUT_MS = 15000;
 const IMAGE_TIMEOUT_MS = 6500;
 
 interface AssistantKey {
@@ -791,10 +791,10 @@ async function prepareCleanPanelImage(
       .toBuffer(),
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 400 ? 400 : meta.width,
+        width: meta.width > 320 ? 320 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 48 })
+      .jpeg({ quality: 42 })
       .toBuffer(),
   ]);
 
@@ -823,20 +823,23 @@ async function scanAndTranslatePanel(
 
   let bubbles: BubbleItem[] = [];
 
-  try {
-    const geminiRaw = await callMultiAssistantSmart(pool, [
-      {
-        inlineData: {
-          mimeType: "image/jpeg",
-          data: scanBuffer.toString("base64"),
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      const geminiRaw = await callMultiAssistantSmart(pool, [
+        {
+          inlineData: {
+            mimeType: "image/jpeg",
+            data: scanBuffer.toString("base64"),
+          },
         },
-      },
-      { text: scanPrompt },
-    ]);
+        { text: scanPrompt },
+      ]);
 
-    bubbles = parseBubblesFromScanJson(geminiRaw);
-  } catch {
-    bubbles = [];
+      bubbles = parseBubblesFromScanJson(geminiRaw);
+      if (bubbles.length > 0) break;
+    } catch {
+      // retry once if needed
+    }
   }
 
   return {
@@ -1042,7 +1045,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const CONCURRENCY = Math.min(Math.max(pool.length, 1), 3);
+    const CONCURRENCY = Math.min(Math.max(pool.length, 1), 2);
     const translatedPanels: TranslatedPanel[] = [];
     let lastContextSnippet = "";
 
