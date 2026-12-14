@@ -6,7 +6,7 @@ export const maxDuration = 60;
 
 const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const MAX_CHAPTER_PANELS = 16;
-const GEMINI_TIMEOUT_MS = 12000;
+const GEMINI_TIMEOUT_MS = 13500;
 const IMAGE_TIMEOUT_MS = 6500;
 
 interface AssistantKey {
@@ -32,6 +32,8 @@ interface TranslatedPanel {
 
 interface ChapterCacheEntry {
   title: string;
+  sourceUrl: string;
+  sourceDomain: string;
   nextChapterUrl: string | null;
   panels: TranslatedPanel[];
   updatedAt: number;
@@ -52,6 +54,14 @@ const globalForWisal = globalThis as typeof globalThis & {
 const chapterCache =
   globalForWisal.__wisalChapterCache || new Map<string, ChapterCacheEntry>();
 globalForWisal.__wisalChapterCache = chapterCache;
+
+function extractDomainName(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    return "manhwa-source";
+  }
+}
 
 function getAssistantPool(): AssistantKey[] {
   const rawList: string[] = [];
@@ -759,17 +769,17 @@ async function prepareCleanPanelImage(
   const [displayBuffer, scanBuffer] = await Promise.all([
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 860 ? 860 : meta.width,
+        width: meta.width > 900 ? 900 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 78 })
+      .jpeg({ quality: 80 })
       .toBuffer(),
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 440 ? 440 : meta.width,
+        width: meta.width > 460 ? 460 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 52 })
+      .jpeg({ quality: 55 })
       .toBuffer(),
   ]);
 
@@ -784,34 +794,44 @@ async function scanAndTranslatePanel(
   displayImage: string,
   scanBuffer: Buffer,
   panelNumber: number,
+  sourceTitle: string,
   prevContextSnippet: string
 ): Promise<TranslatedPanel> {
   const contextLine = prevContextSnippet
-    ? `\nسياق مختصر من اللوحة السابقة (لتكملة أي جملة مقسومة أو الحفاظ على الاتساق): "${prevContextSnippet}"`
+    ? `\nالسياق السابق للفصل: "${prevContextSnippet}"`
     : "";
 
-  const scanPrompt = `امسح هذه اللوحة بسرعة وبدقة وترجم كل حوار أو نص أو عبارة إنجليزية ظاهرة فيها إلى عربية طبيعية وسلسة كأن المانهوا مترجمة من الأساس (تجنب الترجمة الحرفية الركيكة)، وحدد موقع كل نص عبر "box_2d":[ymin,xmin,ymax,xmax] (0-1000):${contextLine}
+  const primaryScanPrompt = `أنت محرك مسح وترجمة فوري واحترافي للمانهوا (الفصل: ${sourceTitle}).
+امسح هذه اللوحة بسرعة وبدقة: التقط كل حوار أو نص أو عبارة أو صوت إنجليزي ظاهر في اللوحة، وترجمه إلى عربية طبيعية وسلسة ومناسبة للمشهد وكأن المانهوا مترجمة من الأصل (تجنب الحرفية الركيكة)، وحدد موقع كل نص عبر "box_2d":[ymin,xmin,ymax,xmax] (0-1000):${contextLine}
 
 أعد JSON فقط:
 [{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"ترجمة عربية سلسة وطبيعية"}]
 إذا لا يوجد نص أعد [].`;
 
+  const retryScanPrompt = `امسح اللوحة مجدداً واستخرج كل الكلمات والحوارات الإنجليزية الظاهرة وترجمها إلى عربية واضحة وسلسة:
+[{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"الترجمة"}]`;
+
   let bubbles: BubbleItem[] = [];
 
-  try {
-    const geminiRaw = await callMultiAssistantSmart(pool, [
-      {
-        inlineData: {
-          mimeType: "image/jpeg",
-          data: scanBuffer.toString("base64"),
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      const geminiRaw = await callMultiAssistantSmart(pool, [
+        {
+          inlineData: {
+            mimeType: "image/jpeg",
+            data: scanBuffer.toString("base64"),
+          },
         },
-      },
-      { text: scanPrompt },
-    ]);
+        { text: pass === 0 ? primaryScanPrompt : retryScanPrompt },
+      ]);
 
-    bubbles = parseBubblesFromScanJson(geminiRaw);
-  } catch {
-    bubbles = [];
+      bubbles = parseBubblesFromScanJson(geminiRaw);
+      if (bubbles.length > 0) {
+        break;
+      }
+    } catch {
+      // try second pass if available
+    }
   }
 
   return {
@@ -866,6 +886,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const sourceDomain = extractDomainName(targetUrl);
+
     const cached = chapterCache.get(targetUrl);
     if (
       !forceRefresh &&
@@ -877,6 +899,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           title: cached.title,
+          sourceUrl: cached.sourceUrl || targetUrl,
+          sourceDomain: cached.sourceDomain || sourceDomain,
           nextChapterUrl: cached.nextChapterUrl,
           translation: buildPanelsSummarySafe(cached.panels),
           images: cached.panels.map((p) => p.image),
@@ -992,6 +1016,8 @@ export async function POST(req: NextRequest) {
 
       chapterCache.set(targetUrl, {
         title: pageTitle,
+        sourceUrl: targetUrl,
+        sourceDomain,
         nextChapterUrl,
         panels: fetchPanels,
         updatedAt: Date.now(),
@@ -1000,6 +1026,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           title: pageTitle,
+          sourceUrl: targetUrl,
+          sourceDomain,
           nextChapterUrl,
           translation: "",
           images: fetchPanels.map((p) => p.image),
@@ -1025,6 +1053,7 @@ export async function POST(req: NextRequest) {
               p.displayImage,
               p.scanBuffer,
               p.panelNumber,
+              pageTitle,
               chunkContext
             );
           } catch {
@@ -1051,6 +1080,8 @@ export async function POST(req: NextRequest) {
     if (hasAnyTranslatedBubble(translatedPanels)) {
       chapterCache.set(targetUrl, {
         title: pageTitle,
+        sourceUrl: targetUrl,
+        sourceDomain,
         nextChapterUrl,
         panels: translatedPanels,
         updatedAt: Date.now(),
@@ -1062,6 +1093,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         title: pageTitle,
+        sourceUrl: targetUrl,
+        sourceDomain,
         nextChapterUrl,
         translation: buildPanelsSummarySafe(translatedPanels),
         images: translatedPanels.map((p) => p.image),
