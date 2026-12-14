@@ -14,19 +14,39 @@ import {
 function guessNextChapterUrl(currentUrl: string): string | null {
   try {
     const parsed = new URL(currentUrl);
-    const full = parsed.toString();
+    let updated = false;
 
-    const patterns = [
-      /(chapter[-_]?|ch[-_]?|ep[-_]?|episode[-_]?|\/)(\d+)(?!.*\d)/i,
-    ];
+    if (parsed.searchParams.has("episode_no")) {
+      const currentEp = parseInt(parsed.searchParams.get("episode_no") || "", 10);
+      if (!Number.isNaN(currentEp) && currentEp > 0) {
+        parsed.searchParams.set("episode_no", String(currentEp + 1));
+        updated = true;
+      }
+    }
 
-    for (const pattern of patterns) {
-      if (pattern.test(full)) {
-        return full.replace(pattern, (_, prefix: string, numStr: string) => {
+    const pathPattern = /(episode[-_]?|chapter[-_]?|ch[-_]?|ep[-_]?)(\d+)/i;
+    if (pathPattern.test(parsed.pathname)) {
+      parsed.pathname = parsed.pathname.replace(
+        pathPattern,
+        (_, prefix: string, numStr: string) => {
           const nextNum = parseInt(numStr, 10) + 1;
           return `${prefix}${nextNum}`;
-        });
-      }
+        }
+      );
+      updated = true;
+    }
+
+    if (updated) {
+      return parsed.toString();
+    }
+
+    const full = parsed.toString();
+    const fallbackPattern = /(\/)(\d+)(?!.*\d)/;
+    if (fallbackPattern.test(full)) {
+      return full.replace(fallbackPattern, (_, prefix: string, numStr: string) => {
+        const nextNum = parseInt(numStr, 10) + 1;
+        return `${prefix}${nextNum}`;
+      });
     }
 
     return null;
@@ -40,6 +60,7 @@ export default function Home() {
   const [nextUrl, setNextUrl] = useState<string | null>(null);
   const [chapter, setChapter] = useState("");
   const [translatedText, setTranslatedText] = useState("");
+  const [images, setImages] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -65,6 +86,7 @@ export default function Home() {
     setLoading(true);
     setError("");
     setTranslatedText("");
+    setImages([]);
     setNextUrl(null);
 
     try {
@@ -82,19 +104,25 @@ export default function Home() {
         throw new Error(data.error || "تعذرت ترجمة الفصل");
       }
 
-      const finalTranslation =
+      const rawTranslation =
         typeof data.translation === "string"
           ? data.translation
           : typeof data.translatedText === "string"
           ? data.translatedText
           : "";
 
-      if (!finalTranslation.trim()) {
-        throw new Error("تم استلام الرد ولكن لم يظهر نص الترجمة.");
+      const finalTranslation = rawTranslation.replace(/\*\*/g, "").trim();
+      const receivedImages = Array.isArray(data.images)
+        ? data.images.filter((item: unknown): item is string => typeof item === "string" && item.length > 0)
+        : [];
+
+      if (!finalTranslation && receivedImages.length === 0) {
+        throw new Error("تم استلام الرد ولكن لم تظهر الترجمة أو الصور.");
       }
 
       setChapter(data.title || "الفصل المترجم");
       setTranslatedText(finalTranslation);
+      setImages(receivedImages);
       setNextUrl(
         typeof data.nextChapterUrl === "string" && data.nextChapterUrl
           ? data.nextChapterUrl
@@ -114,6 +142,7 @@ export default function Home() {
 
     if (!candidateNext) {
       setTranslatedText("");
+      setImages([]);
       setChapter("");
       setError("ضعي رابط الفصل التالي للمتابعة");
       window.scrollTo({ top: 0, behavior: "smooth" });
@@ -186,7 +215,7 @@ export default function Home() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") translateChapter();
               }}
-              placeholder="https://mangadex.org/chapter/..."
+              placeholder="https://www.webtoons.com/..."
               className="w-full bg-transparent text-sm text-white outline-none placeholder:text-gray-600"
               dir="ltr"
             />
@@ -217,21 +246,38 @@ export default function Home() {
           )}
         </div>
 
-        {translatedText && (
+        {(images.length > 0 || translatedText) && (
           <section className="mt-8 rounded-3xl border border-white/10 bg-[#17151e] p-5 md:p-8">
             <div className="mb-6 flex items-center gap-3 border-b border-white/10 pb-5">
               <BookOpen className="text-purple-400" size={24} />
               <h3 className="text-xl font-bold">{chapter}</h3>
             </div>
 
-            <article className="whitespace-pre-wrap text-right leading-9 text-gray-200">
-              {translatedText}
-            </article>
+            {images.length > 0 && (
+              <div className="mb-8 flex flex-col items-center gap-4">
+                {images.map((imgSrc, index) => (
+                  <img
+                    key={index}
+                    src={imgSrc}
+                    alt={`لوحة ${index + 1} مترجمة`}
+                    referrerPolicy="no-referrer"
+                    className="w-full max-w-2xl rounded-2xl border border-white/10 object-contain"
+                  />
+                ))}
+              </div>
+            )}
+
+            {translatedText && (
+              <article className="whitespace-pre-wrap rounded-2xl border border-white/10 bg-[#0e0d13] p-5 text-right leading-9 text-gray-200">
+                {translatedText}
+              </article>
+            )}
 
             <div className="mt-8 flex justify-between gap-3">
               <button
                 onClick={() => {
                   setTranslatedText("");
+                  setImages([]);
                   setChapter("");
                 }}
                 className="flex items-center gap-2 rounded-xl border border-white/10 px-5 py-3 text-sm hover:bg-white/5"
