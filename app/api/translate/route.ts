@@ -105,7 +105,6 @@ function pickBestAssistant(pool: AssistantKey[]): AssistantKey {
   const currentIdx = globalForWisal.__wisalRoundRobinIdx ?? 0;
   globalForWisal.__wisalRoundRobinIdx = currentIdx + 1;
 
-  // إذا تساوى الضغط بين أكثر من مساعد، نختار بالتناوب بينهم بشكل منظم
   const lowestLoad = sorted[0].inFlight;
   const leastBusy = sorted.filter((item) => item.inFlight === lowestLoad);
   return leastBusy[currentIdx % leastBusy.length];
@@ -310,18 +309,18 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 3500;
+      assistant.cooldownUntil = Date.now() + 2500;
       if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 3500));
+        await new Promise((r) => setTimeout(r, 2500));
       } else {
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 50));
       }
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 1500;
-      await new Promise((r) => setTimeout(r, 200));
+      assistant.cooldownUntil = Date.now() + 1000;
+      await new Promise((r) => setTimeout(r, 150));
       continue;
     }
 
@@ -383,7 +382,7 @@ async function fetchChapterSmart(
       const res = await fetch(targetUrl, {
         headers,
         redirect: "follow",
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(8000),
       });
       lastStatus = res.status;
 
@@ -581,7 +580,7 @@ async function tryFetchImageBuffer(
           "Sec-Fetch-Site": "cross-site",
         },
         redirect: "follow",
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(7000),
       });
 
       if (!res.ok) continue;
@@ -618,21 +617,22 @@ async function prepareCleanPanelImage(
     return null;
   }
 
-  const displayBuffer = await sharp(rawBuffer)
-    .resize({
-      width: meta.width > 920 ? 920 : meta.width,
-      withoutEnlargement: true,
-    })
-    .jpeg({ quality: 82 })
-    .toBuffer();
-
-  const geminiBuffer = await sharp(rawBuffer)
-    .resize({
-      width: meta.width > 640 ? 640 : meta.width,
-      withoutEnlargement: true,
-    })
-    .jpeg({ quality: 72 })
-    .toBuffer();
+  const [displayBuffer, geminiBuffer] = await Promise.all([
+    sharp(rawBuffer)
+      .resize({
+        width: meta.width > 920 ? 920 : meta.width,
+        withoutEnlargement: true,
+      })
+      .jpeg({ quality: 82 })
+      .toBuffer(),
+    sharp(rawBuffer)
+      .resize({
+        width: meta.width > 560 ? 560 : meta.width,
+        withoutEnlargement: true,
+      })
+      .jpeg({ quality: 66 })
+      .toBuffer(),
+  ]);
 
   return {
     displayImage: `data:image/jpeg;base64,${displayBuffer.toString("base64")}`,
@@ -707,11 +707,14 @@ async function prefetchChapterInBackground(targetUrl: string) {
       MAX_CHAPTER_PANELS
     );
 
+    const fetched = await Promise.all(
+      allImageUrls.map((u) => tryFetchImageBuffer(u, targetUrl))
+    );
+
     const panels: TranslatedPanel[] = [];
-    for (const imgUrl of allImageUrls) {
-      const fetched = await tryFetchImageBuffer(imgUrl, targetUrl);
-      if (!fetched) continue;
-      const prepared = await prepareCleanPanelImage(fetched.buffer);
+    for (const item of fetched) {
+      if (!item) continue;
+      const prepared = await prepareCleanPanelImage(item.buffer);
       if (!prepared) continue;
       panels.push({
         panelNumber: panels.length + 1,
