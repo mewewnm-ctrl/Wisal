@@ -113,7 +113,10 @@ export default function Home() {
 
       const finalTranslation = rawTranslation.replace(/\*\*/g, "").trim();
       const receivedImages = Array.isArray(data.images)
-        ? data.images.filter((item: unknown): item is string => typeof item === "string" && item.length > 0)
+        ? data.images.filter(
+            (item: unknown): item is string =>
+              typeof item === "string" && item.length > 0
+          )
         : [];
 
       if (!finalTranslation && receivedImages.length === 0) {
@@ -145,11 +148,11 @@ export default function Home() {
       setImages([]);
       setChapter("");
       setError("ضعي رابط الفصل التالي للمتابعة");
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
       return;
     }
 
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
     await translateChapter(candidateNext);
   }
 
