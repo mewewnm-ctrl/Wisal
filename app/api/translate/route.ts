@@ -45,11 +45,16 @@ const globalForWisal = globalThis as typeof globalThis & {
   __wisalChapterCache?: Map<string, ChapterCacheEntry>;
   __wisalAssistants?: AssistantKey[];
   __wisalRoundRobinIdx?: number;
+  __wisalPrefetching?: Set<string>;
 };
 
 const chapterCache =
   globalForWisal.__wisalChapterCache || new Map<string, ChapterCacheEntry>();
 globalForWisal.__wisalChapterCache = chapterCache;
+
+const prefetchingSet =
+  globalForWisal.__wisalPrefetching || new Set<string>();
+globalForWisal.__wisalPrefetching = prefetchingSet;
 
 function getAssistantPool(): AssistantKey[] {
   const rawList: string[] = [];
@@ -280,7 +285,7 @@ async function callGeminiOnAssistant(
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
       }),
-      signal: AbortSignal.timeout(9500),
+      signal: AbortSignal.timeout(8500),
     });
 
     const data = await response.json().catch(() => ({}));
@@ -322,7 +327,7 @@ async function callMultiAssistantSmart(
     throw new Error("مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم");
   }
 
-  const maxAttempts = Math.min(pool.length * 2, 6);
+  const maxAttempts = Math.min(pool.length + 1, 5);
   let lastError = "فشل طلب الترجمة من المساعد الذكي";
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -336,18 +341,12 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 1500;
-      if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 1200));
-      } else {
-        await new Promise((r) => setTimeout(r, 20));
-      }
+      assistant.cooldownUntil = Date.now() + 1200;
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 700;
-      await new Promise((r) => setTimeout(r, 80));
+      assistant.cooldownUntil = Date.now() + 600;
       continue;
     }
 
@@ -384,11 +383,11 @@ async function fetchMangaDexChapter(
     const [atHomeRes, metaRes] = await Promise.all([
       fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
         headers,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(7000),
       }),
       fetch(`https://api.mangadex.org/chapter/${chapterId}`, {
         headers,
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(6000),
       }).catch(() => null),
     ]);
 
@@ -475,9 +474,9 @@ async function fetchViaFlareSolverr(
       body: JSON.stringify({
         cmd: "request.get",
         url: targetUrl,
-        maxTimeout: 45000,
+        maxTimeout: 40000,
       }),
-      signal: AbortSignal.timeout(50000),
+      signal: AbortSignal.timeout(45000),
     });
 
     if (!res.ok) return { ok: false, html: "" };
@@ -515,30 +514,14 @@ async function fetchChapterSmart(
         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "Accept-Language": "en-US,en;q=0.9,ar-SA;q=0.8,ar;q=0.7",
       Referer: parentUrl,
-      "Sec-Fetch-Dest": "document",
-      "Sec-Fetch-Mode": "navigate",
-      "Sec-Fetch-Site": "same-origin",
     },
     {
       "User-Agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
       Accept:
-        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-      "Accept-Language": "en-US,en;q=0.9",
-      Referer: `${origin}/`,
-      "Upgrade-Insecure-Requests": "1",
-      "Sec-Fetch-Dest": "document",
-      "Sec-Fetch-Mode": "navigate",
-      "Sec-Fetch-Site": "cross-site",
-      "Sec-Fetch-User": "?1",
-    },
-    {
-      "User-Agent":
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
-      Accept:
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
       "Accept-Language": "en-US,en;q=0.9",
-      Referer: "https://www.google.com/",
+      Referer: `${origin}/`,
     },
   ];
 
@@ -549,7 +532,7 @@ async function fetchChapterSmart(
       const res = await fetch(targetUrl, {
         headers,
         redirect: "follow",
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(6000),
       });
       lastStatus = res.status;
 
@@ -658,15 +641,6 @@ function extractAllChapterImages(html: string, baseUrl: string): string[] {
         /https?:\/\/[^"'\\\s<>()]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>()]*)?/gi
       ) || [];
     rawCandidates.push(...matchesWithExt);
-
-    const fieldMatches =
-      cleanScript.match(
-        /"(?:url|src|image|img|path)"\s*:\s*"(https?:\/\/[^"]+)"/gi
-      ) || [];
-    for (const m of fieldMatches) {
-      const urlPart = m.match(/https?:\/\/[^"]+/i)?.[0];
-      if (urlPart) rawCandidates.push(urlPart);
-    }
   });
 
   const normalizedHtml = html
@@ -746,9 +720,6 @@ async function tryFetchImageBuffer(
           Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9",
           Referer: ref,
-          "Sec-Fetch-Dest": "image",
-          "Sec-Fetch-Mode": "no-cors",
-          "Sec-Fetch-Site": "cross-site",
         },
         redirect: "follow",
         signal: AbortSignal.timeout(5500),
@@ -794,14 +765,14 @@ async function prepareCleanPanelImage(
         width: meta.width > 920 ? 920 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 82 })
+      .jpeg({ quality: 80 })
       .toBuffer(),
     sharp(rawBuffer)
       .resize({
         width: meta.width > 480 ? 480 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 58 })
+      .jpeg({ quality: 56 })
       .toBuffer(),
   ]);
 
@@ -817,13 +788,10 @@ async function translatePreparedPanelAccurate(
   geminiBuffer: Buffer,
   panelNumber: number
 ): Promise<TranslatedPanel> {
-  const promptText = `أنت مترجم مانهوا محترف وذكي. اقرأ كل نص أو فقاعة حوار أو عبارة إنجليزية في هذه اللوحة (بما فيها النصوص المقسومة أو المكتوبة على الخلفية أو في أسفل اللوحة) وترجمها بأسلوب مانهوا عربي طبيعي ومفهوم وليس ترجمة حرفية جافة أو آلية:
-1. حدد مركز كل فقاعة أو عبارة عبر "box_2d": [ymin, xmin, ymax, xmax] (0-1000) حول النص أو الفقاعة نفسها.
-2. اكتب "arabic" بعربية سلسة وواضحة ومناسبة للسياق الدرامي/الكوميدي للمانهوا بدون أي رموز أو أرقام أو إنجليزي خام.
-
+  const promptText = `استخرج وترجم كل حوار أو عبارة إنجليزية في اللوحة إلى عربية طبيعية وسلسة بأسلوب مانهوا:
 أعد JSON فقط:
-[{"box_2d":[120,250,240,750],"arabic":"ترجمة طبيعية للمانهوا"}]
-إذا لا يوجد نص إنجليزي ظاهر أعد [].`;
+[{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"الترجمة"}]
+إذا لا يوجد نص أعد [].`;
 
   let bubbles: BubbleItem[] = [];
 
@@ -852,9 +820,20 @@ async function translatePreparedPanelAccurate(
 }
 
 async function prefetchChapterInBackground(targetUrl: string) {
-  try {
-    if (chapterCache.has(targetUrl)) return;
+  if (prefetchingSet.has(targetUrl)) return;
 
+  const existing = chapterCache.get(targetUrl);
+  if (
+    existing &&
+    existing.panels.length > 0 &&
+    existing.panels.some((p) => p.bubbles.length > 0 || p.captions.length > 0)
+  ) {
+    return;
+  }
+
+  prefetchingSet.add(targetUrl);
+  try {
+    const pool = getAssistantPool();
     const mdChapterId = extractMangaDexChapterId(targetUrl);
     let pageTitle = "الفصل المترجم";
     let nextChapterUrl: string | null = null;
@@ -886,29 +865,62 @@ async function prefetchChapterInBackground(targetUrl: string) {
       allImageUrls.map((u) => tryFetchImageBuffer(u, targetUrl))
     );
 
-    const panels: TranslatedPanel[] = [];
+    const prepared: Array<{
+      panelNumber: number;
+      displayImage: string;
+      geminiBuffer: Buffer;
+    }> = [];
+
     for (const item of fetched) {
       if (!item) continue;
-      const prepared = await prepareCleanPanelImage(item.buffer);
-      if (!prepared) continue;
-      panels.push({
-        panelNumber: panels.length + 1,
-        image: prepared.displayImage,
-        captions: [],
-        bubbles: [],
+      const p = await prepareCleanPanelImage(item.buffer);
+      if (!p) continue;
+      prepared.push({
+        panelNumber: prepared.length + 1,
+        displayImage: p.displayImage,
+        geminiBuffer: p.geminiBuffer,
       });
     }
 
-    if (panels.length > 0 && !chapterCache.has(targetUrl)) {
-      chapterCache.set(targetUrl, {
-        title: pageTitle,
-        nextChapterUrl,
-        panels,
-        updatedAt: Date.now(),
-      });
+    if (prepared.length === 0) return;
+
+    const translatedPanels: TranslatedPanel[] = [];
+    const CONCURRENCY = Math.min(Math.max(pool.length, 1), 4);
+
+    for (let i = 0; i < prepared.length; i += CONCURRENCY) {
+      const chunk = prepared.slice(i, i + CONCURRENCY);
+      const chunkResults = await Promise.all(
+        chunk.map(async (p) => {
+          try {
+            return await translatePreparedPanelAccurate(
+              pool,
+              p.displayImage,
+              p.geminiBuffer,
+              p.panelNumber
+            );
+          } catch {
+            return {
+              panelNumber: p.panelNumber,
+              image: p.displayImage,
+              captions: [],
+              bubbles: [],
+            };
+          }
+        })
+      );
+      translatedPanels.push(...chunkResults);
     }
+
+    chapterCache.set(targetUrl, {
+      title: pageTitle,
+      nextChapterUrl,
+      panels: translatedPanels,
+      updatedAt: Date.now(),
+    });
   } catch {
     // ignore background prefetch error
+  } finally {
+    prefetchingSet.delete(targetUrl);
   }
 }
 
@@ -945,13 +957,7 @@ export async function POST(req: NextRequest) {
         void prefetchChapterInBackground(cached.nextChapterUrl);
       }
 
-      const translationSummary = cached.panels
-        .map((p) =>
-          p.captions.length > 0
-            ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
-            : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
-        )
-        .join("\n\n");
+      const translationSummary = buildPanelsSummarySafe(cached.panels);
 
       if (streamMode) {
         const encoder = new TextEncoder();
@@ -1150,24 +1156,7 @@ export async function POST(req: NextRequest) {
               bubbles: [],
             })
           );
-          let nextFlushIndex = 0;
-
-          const flushReadyPanels = () => {
-            while (nextFlushIndex < resultsByIndex.length) {
-              const ready = resultsByIndex[nextFlushIndex];
-              controller.enqueue(
-                encoder.encode(
-                  JSON.stringify({
-                    type: "panel",
-                    panel: ready,
-                    progress: nextFlushIndex + 1,
-                    total: preparedPanels.length,
-                  }) + "\n"
-                )
-              );
-              nextFlushIndex++;
-            }
-          };
+          let completedCount = 0;
 
           try {
             controller.enqueue(
@@ -1186,25 +1175,39 @@ export async function POST(req: NextRequest) {
               await Promise.all(
                 chunk.map(async (p, offset) => {
                   const idx = i + offset;
+                  let panelResult: TranslatedPanel = {
+                    panelNumber: p.panelNumber,
+                    image: p.displayImage,
+                    captions: [],
+                    bubbles: [],
+                  };
+
                   try {
-                    const translated = await translatePreparedPanelAccurate(
+                    panelResult = await translatePreparedPanelAccurate(
                       pool,
                       p.displayImage,
                       p.geminiBuffer,
                       p.panelNumber
                     );
-                    resultsByIndex[idx] = translated;
                   } catch {
-                    resultsByIndex[idx] = {
-                      panelNumber: p.panelNumber,
-                      image: p.displayImage,
-                      captions: [],
-                      bubbles: [],
-                    };
+                    // keep safe panel on timeout/error
                   }
+
+                  resultsByIndex[idx] = panelResult;
+                  completedCount += 1;
+
+                  controller.enqueue(
+                    encoder.encode(
+                      JSON.stringify({
+                        type: "panel",
+                        panel: panelResult,
+                        progress: completedCount,
+                        total: preparedPanels.length,
+                      }) + "\n"
+                    )
+                  );
                 })
               );
-              flushReadyPanels();
             }
 
             const translationSummary = buildPanelsSummarySafe(resultsByIndex);
