@@ -6,6 +6,12 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const MODEL_NAME = "gemini-3.5-flash-lite";
 const MAX_IMAGES = 3;
 
+interface PanelCaption {
+  position: "top" | "middle" | "bottom";
+  boxBg: "light" | "dark";
+  arabic: string;
+}
+
 function escapeXml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -15,82 +21,152 @@ function escapeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function wrapArabicLines(text: string, maxCharsPerLine = 42): string[] {
-  const paragraphs = text
-    .replace(/\*\*/g, "")
-    .split(/\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
+function wrapArabic(text: string, maxChars: number): string[] {
+  const words = text.replace(/\*\*/g, "").trim().split(/\s+/).filter(Boolean);
   const lines: string[] = [];
+  let current = "";
 
-  for (const para of paragraphs) {
-    const words = para.split(/\s+/);
-    let current = "";
-
-    for (const word of words) {
-      const candidate = current ? `${current} ${word}` : word;
-      if (candidate.length <= maxCharsPerLine) {
-        current = candidate;
-      } else {
-        if (current) lines.push(current);
-        current = word;
-      }
+  for (const w of words) {
+    const next = current ? `${current} ${w}` : w;
+    if (next.length <= maxChars) {
+      current = next;
+    } else {
+      if (current) lines.push(current);
+      current = w;
     }
-
-    if (current) lines.push(current);
   }
-
-  return lines.slice(0, 14);
+  if (current) lines.push(current);
+  return lines.slice(0, 6);
 }
 
-async function renderArabicOnImage(
+function parseCaptions(raw: string): PanelCaption[] {
+  const cleaned = raw
+    .replace(/```json|```/gi, "")
+    .replace(/\*\*/g, "")
+    .trim();
+
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .map((item) => {
+          const pos =
+            item?.position === "top" || item?.position === "bottom"
+              ? item.position
+              : "middle";
+          const bg = item?.boxBg === "dark" ? "dark" : "light";
+          const arabic = typeof item?.arabic === "string" ? item.arabic.trim() : "";
+          return { position: pos, boxBg: bg, arabic };
+        })
+        .filter((x) => x.arabic.length > 0 && !/^لا توجد نصوص/i.test(x.arabic));
+    }
+  } catch {
+    // fallback إذا لم يرجع JSON سليم
+  }
+
+  if (!cleaned || /^لا توجد نصوص/i.test(cleaned)) {
+    return [];
+  }
+
+  return [
+    {
+      position: "bottom",
+      boxBg: "light",
+      arabic: cleaned.slice(0, 240),
+    },
+  ];
+}
+
+async function renderOverlaysOnPanel(
   imageBuffer: Buffer,
-  arabicText: string
+  captions: PanelCaption[]
 ): Promise<string> {
   const image = sharp(imageBuffer);
-  const metadata = await image.metadata();
-  const width = metadata.width || 800;
-  const height = metadata.height || 1000;
+  const meta = await image.metadata();
+  const width = meta.width || 800;
+  const height = meta.height || 1000;
 
-  const cleanText = arabicText.trim();
-  if (!cleanText || /لا توجد نصوص/i.test(cleanText)) {
+  if (captions.length === 0) {
     const out = await image.jpeg({ quality: 82 }).toBuffer();
     return `data:image/jpeg;base64,${out.toString("base64")}`;
   }
 
-  const maxChars = Math.max(26, Math.floor(width / 20));
-  const lines = wrapArabicLines(cleanText, maxChars);
-  const lineHeight = 34;
-  const paddingY = 24;
-  const boxHeight = lines.length * lineHeight + paddingY * 2;
-  const boxY = Math.max(0, height - boxHeight);
-  const startY = boxY + paddingY + 24;
+  const fontSize = Math.max(18, Math.min(28, Math.round(width / 28)));
+  const lineHeight = Math.round(fontSize * 1.45);
+  const maxChars = Math.max(20, Math.floor((width * 0.78) / (fontSize * 0.62)));
+  const boxWidth = Math.round(width * 0.86);
+  const boxX = Math.round((width - boxWidth) / 2);
 
-  const tspans = lines
-    .map(
-      (line, idx) =>
-        `<tspan x="${width - 28}" y="${startY + idx * lineHeight}">${escapeXml(
-          line
-        )}</tspan>`
-    )
+  const svgBlocks = captions
+    .map((cap, idx) => {
+      const lines = wrapArabic(cap.arabic, maxChars);
+      const boxHeight = Math.max(
+        lineHeight + 24,
+        lines.length * lineHeight + 24
+      );
+
+      let baseY = Math.round(height * 0.45 - boxHeight / 2);
+      if (cap.position === "top") {
+        baseY = Math.round(height * 0.14);
+      } else if (cap.position === "bottom") {
+        baseY = Math.round(height * 0.72);
+      }
+
+      const boxY = Math.max(
+        12,
+        Math.min(height - boxHeight - 12, baseY + idx * 12)
+      );
+
+      const fillRect =
+        cap.boxBg === "dark"
+          ? "rgba(15, 14, 20, 0.92)"
+          : "rgba(255, 255, 255, 0.95)";
+      const borderStroke =
+        cap.boxBg === "dark" ? "#a855f7" : "#111827";
+      const textColor = cap.boxBg === "dark" ? "#ffffff" : "#111827";
+
+      const textX = boxX + boxWidth - 18;
+      const firstLineY = boxY + 18 + fontSize * 0.85;
+
+      const tspans = lines
+        .map(
+          (line, lIdx) =>
+            `<tspan x="${textX}" y="${firstLineY + lIdx * lineHeight}">${escapeXml(
+              line
+            )}</tspan>`
+        )
+        .join("");
+
+      return `
+        <rect
+          x="${boxX}"
+          y="${boxY}"
+          width="${boxWidth}"
+          height="${boxHeight}"
+          rx="16"
+          ry="16"
+          fill="${fillRect}"
+          stroke="${borderStroke}"
+          stroke-width="2"
+        />
+        <text
+          direction="rtl"
+          unicode-bidi="plaintext"
+          text-anchor="end"
+          fill="${textColor}"
+          font-size="${fontSize}"
+          font-weight="700"
+          font-family="DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
+        >
+          ${tspans}
+        </text>
+      `;
+    })
     .join("");
 
   const svgOverlay = Buffer.from(
     `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
-      <rect x="0" y="${boxY}" width="${width}" height="${boxHeight}" fill="rgba(12, 11, 16, 0.90)" />
-      <rect x="0" y="${boxY}" width="${width}" height="3" fill="#a855f7" />
-      <text
-        direction="rtl"
-        unicode-bidi="plaintext"
-        text-anchor="end"
-        fill="#ffffff"
-        font-size="23"
-        font-weight="600"
-        font-family="DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
-      >
-        ${tspans}
-      </text>
+      ${svgBlocks}
     </svg>`
   );
 
@@ -129,13 +205,12 @@ async function callGeminiWithRetry(
       throw new Error(data?.error?.message || "فشل طلب Gemini");
     }
 
-    const text =
+    return (
       data?.candidates?.[0]?.content?.parts
         ?.map((p: { text?: string }) => p?.text || "")
         .join("\n")
-        .trim() || "";
-
-    return text;
+        .trim() || ""
+    );
   }
 
   return "";
@@ -152,7 +227,10 @@ function extractImageUrls(html: string, baseUrl: string): string[] {
       .get(),
   ];
 
-  const regexMatches = html.match(/https?:\/\/[^"'\\\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>]*)?/gi) || [];
+  const regexMatches =
+    html.match(
+      /https?:\/\/[^"'\\\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>]*)?/gi
+    ) || [];
 
   for (const raw of [...candidates, ...regexMatches]) {
     const cleaned = raw.replace(/&amp;/g, "&").trim();
@@ -215,14 +293,16 @@ export async function POST(req: NextRequest) {
       $("title").text().trim() ||
       "الفصل المترجم";
 
-    const imageUrls = extractImageUrls(html, targetUrl).slice(0, MAX_IMAGES);
-
-    if (imageUrls.length === 0) {
+    const allImageUrls = extractImageUrls(html, targetUrl);
+    if (allImageUrls.length === 0) {
       return NextResponse.json(
         { error: "لم يتم العثور على صور داخل رابط الفصل" },
         { status: 404 }
       );
     }
+
+    const startIdx = allImageUrls.length > 5 ? 2 : 0;
+    const imageUrls = allImageUrls.slice(startIdx, startIdx + MAX_IMAGES);
 
     const renderedImages: string[] = [];
     const summaryParts: string[] = [];
@@ -241,9 +321,15 @@ export async function POST(req: NextRequest) {
 
       const arrayBuffer = await imgRes.arrayBuffer();
       const rawBuffer = Buffer.from(arrayBuffer);
+
+      const meta = await sharp(rawBuffer).metadata();
+      if (!meta.width || !meta.height || meta.width < 120 || meta.height < 120) {
+        continue;
+      }
+
       const mimeType = imgRes.headers.get("content-type") || "image/jpeg";
 
-      const translatedPanelText = await callGeminiWithRetry([
+      const geminiRaw = await callGeminiWithRetry([
         {
           inlineData: {
             mimeType,
@@ -251,16 +337,24 @@ export async function POST(req: NextRequest) {
           },
         },
         {
-          text: "استخرج كل النصوص والحوارات الإنجليزية الموجودة في هذه اللوحة من المانهوا وترجمها إلى العربية بأسلوب طبيعي ومختصر مناسب لفقاعات الحوار. إذا لم يوجد نص في اللوحة اكتب: لا توجد نصوص ظاهرة. لا تضف مقدمات أو شروحات.",
+          text: `حلل هذه اللوحة من المانهوا وأرجع JSON فقط بدون أي نص إضافي أو markdown، على الشكل التالي:
+[{"position":"top" | "middle" | "bottom","boxBg":"light" | "dark","arabic":"الترجمة العربية المختصرة والطبيعية للحوار أو النص الإنجليزي في هذا الجزء"}]
+اجعل boxBg يساوي "light" إذا كان النص في فقاعة/خلفية فاتحة أو "dark" إذا كان في خلفية داكنة. إذا لم يكن هناك نص إنجليزي أو حوار واضح، أرجع [].`,
         },
       ]);
 
-      const finalPanelText =
-        translatedPanelText.replace(/\*\*/g, "").trim() || "لا توجد نصوص ظاهرة";
+      const captions = parseCaptions(geminiRaw);
+      const panelNumber = startIdx + i + 1;
 
-      summaryParts.push(`اللوحة ${i + 1}:\n${finalPanelText}`);
+      if (captions.length > 0) {
+        summaryParts.push(
+          `اللوحة ${panelNumber}:\n${captions.map((c) => c.arabic).join("\n")}`
+        );
+      } else {
+        summaryParts.push(`اللوحة ${panelNumber}:\nلا توجد نصوص ظاهرة`);
+      }
 
-      const renderedDataUrl = await renderArabicOnImage(rawBuffer, finalPanelText);
+      const renderedDataUrl = await renderOverlaysOnPanel(rawBuffer, captions);
       renderedImages.push(renderedDataUrl);
     }
 
