@@ -231,6 +231,7 @@ export default function Home() {
   const [nextUrl, setNextUrl] = useState<string | null>(null);
   const [chapter, setChapter] = useState("");
   const [translatedText, setTranslatedText] = useState("");
+  const [translationNote, setTranslationNote] = useState("");
   const [panels, setPanels] = useState<TranslatedPanel[]>([]);
   const [images, setImages] = useState<string[]>([]);
   const [loadingChapter, setLoadingChapter] = useState(false);
@@ -278,6 +279,7 @@ export default function Home() {
     setChapterReady(false);
     setShowSummaryList(false);
     setError("");
+    setTranslationNote("");
     setTranslatedText("");
     setPanels([]);
     setImages([]);
@@ -363,6 +365,9 @@ export default function Home() {
       setImages(receivedImages);
       setPanels(finalPanels);
       setTranslatedText(cleanedSummary || buildSummaryFromPanels(finalPanels));
+      setTranslationNote(
+        typeof data.translationNote === "string" ? data.translationNote : ""
+      );
       setNextUrl(
         typeof data.nextChapterUrl === "string" && data.nextChapterUrl
           ? data.nextChapterUrl
@@ -386,6 +391,7 @@ export default function Home() {
     if (!candidateNext) {
       abortControllerRef.current?.abort();
       setTranslatedText("");
+      setTranslationNote("");
       setImages([]);
       setPanels([]);
       setChapter("");
@@ -399,6 +405,8 @@ export default function Home() {
     window.scrollTo({ top: 0, behavior: "auto" });
     await loadAndTranslateChapter(candidateNext, false);
   }
+
+  const totalBubbles = panels.reduce((sum, p) => sum + p.bubbles.length, 0);
 
   return (
     <main dir="rtl" className="relative min-h-screen bg-[#0c0b10] text-white">
@@ -544,6 +552,18 @@ export default function Home() {
               </div>
             </div>
 
+            {translationNote && (
+              <div
+                className={`mb-5 rounded-xl border px-4 py-2.5 text-xs font-medium ${
+                  totalBubbles > 0
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                }`}
+              >
+                {translationNote}
+              </div>
+            )}
+
             <div className="mx-auto mb-8 w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13] shadow-xl">
               <div className="flex flex-col items-center gap-0">
                 {panels.map((panel: TranslatedPanel) => (
@@ -560,7 +580,10 @@ export default function Home() {
 
                     {panel.translating && (
                       <div className="pointer-events-none absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#121018]/90 px-3 py-1 text-[11px] font-medium text-gray-200 shadow-md backdrop-blur-xs">
-                        <Loader2 size={12} className="animate-spin text-purple-300" />
+                        <Loader2
+                          size={12}
+                          className="animate-spin text-purple-300"
+                        />
                         Translating
                       </div>
                     )}
@@ -603,6 +626,7 @@ export default function Home() {
                 onClick={() => {
                   abortControllerRef.current?.abort();
                   setTranslatedText("");
+                  setTranslationNote("");
                   setImages([]);
                   setPanels([]);
                   setChapter("");
