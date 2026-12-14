@@ -5,8 +5,8 @@ import sharp from "sharp";
 export const maxDuration = 60;
 
 const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-const MAX_CHAPTER_PANELS = 12;
-const GEMINI_TIMEOUT_MS = 13000;
+const MAX_CHAPTER_PANELS = 16;
+const GEMINI_TIMEOUT_MS = 12000;
 const IMAGE_TIMEOUT_MS = 6500;
 
 interface AssistantKey {
@@ -136,7 +136,9 @@ function isGarbledOrTechnicalText(text: string): boolean {
     return true;
   }
   if (
-    /\b(box_?2d|xPct|yPct|boxBg|label|arabic|position|text)\b/i.test(trimmed)
+    /\b(box_?2d|xPct|yPct|boxBg|label|arabic|position|text|scan)\b/i.test(
+      trimmed
+    )
   ) {
     return true;
   }
@@ -200,7 +202,7 @@ function deOverlapBubbles(items: BubbleItem[]): BubbleItem[] {
   return placed;
 }
 
-function parseBubblesFromBoxOrCoords(raw: string): BubbleItem[] {
+function parseBubblesFromScanJson(raw: string): BubbleItem[] {
   const cleaned = raw.replace(/```json|```/gi, "").trim();
 
   try {
@@ -210,24 +212,24 @@ function parseBubblesFromBoxOrCoords(raw: string): BubbleItem[] {
       if (Array.isArray(parsed)) {
         const rawItems: BubbleItem[] = [];
 
-        for (const item of parsed) {
-          if (!item || typeof item !== "object") continue;
+        parsed.forEach((item: unknown, idx: number) => {
+          if (!item || typeof item !== "object") return;
           const obj = item as Record<string, unknown>;
 
           const rawArabic =
             typeof obj.arabic === "string"
               ? obj.arabic
+              : typeof obj.translation === "string"
+              ? obj.translation
               : typeof obj.text === "string"
               ? obj.text
-              : typeof obj.label === "string"
-              ? obj.label
               : "";
 
           const arabic = sanitizeArabicText(rawArabic);
-          if (!arabic) continue;
+          if (!arabic) return;
 
           let xPct = 50;
-          let yPct = 50;
+          let yPct = Math.min(85, 18 + idx * 18);
 
           if (Array.isArray(obj.box_2d) && obj.box_2d.length >= 4) {
             const ymin = Number(obj.box_2d[0]);
@@ -242,19 +244,15 @@ function parseBubblesFromBoxOrCoords(raw: string): BubbleItem[] {
               Number.isFinite(xmax)
             ) {
               xPct = clampNumber(((xmin + xmax) / 2 / 1000) * 100, 18, 82, 50);
-              yPct = clampNumber(((ymin + ymax) / 2 / 1000) * 100, 10, 90, 50);
+              yPct = clampNumber(((ymin + ymax) / 2 / 1000) * 100, 10, 90, yPct);
             }
           } else {
-            let defaultY = 50;
-            if (obj.position === "top") defaultY = 20;
-            else if (obj.position === "bottom") defaultY = 80;
-
             xPct = clampNumber(obj.xPct ?? obj.x, 18, 82, 50);
-            yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, defaultY);
+            yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, yPct);
           }
 
           rawItems.push({ xPct, yPct, arabic });
-        }
+        });
 
         if (rawItems.length > 0) {
           return deOverlapBubbles(rawItems);
@@ -338,14 +336,14 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 1500;
-      await new Promise((r) => setTimeout(r, 80));
+      assistant.cooldownUntil = Date.now() + 1200;
+      await new Promise((r) => setTimeout(r, 60));
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 800;
-      await new Promise((r) => setTimeout(r, 120));
+      assistant.cooldownUntil = Date.now() + 600;
+      await new Promise((r) => setTimeout(r, 80));
       continue;
     }
 
@@ -382,11 +380,11 @@ async function fetchMangaDexChapter(
     const [atHomeRes, metaRes] = await Promise.all([
       fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
         headers,
-        signal: AbortSignal.timeout(7500),
+        signal: AbortSignal.timeout(7000),
       }),
       fetch(`https://api.mangadex.org/chapter/${chapterId}`, {
         headers,
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(5500),
       }).catch(() => null),
     ]);
 
@@ -531,7 +529,7 @@ async function fetchChapterSmart(
       const res = await fetch(targetUrl, {
         headers,
         redirect: "follow",
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(6000),
       });
       lastStatus = res.status;
 
@@ -746,7 +744,7 @@ async function tryFetchImageBuffer(
 
 async function prepareCleanPanelImage(
   rawBuffer: Buffer
-): Promise<{ displayImage: string; geminiBuffer: Buffer } | null> {
+): Promise<{ displayImage: string; scanBuffer: Buffer } | null> {
   let meta;
   try {
     meta = await sharp(rawBuffer).metadata();
@@ -758,39 +756,45 @@ async function prepareCleanPanelImage(
     return null;
   }
 
-  const [displayBuffer, geminiBuffer] = await Promise.all([
+  const [displayBuffer, scanBuffer] = await Promise.all([
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 920 ? 920 : meta.width,
+        width: meta.width > 860 ? 860 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 82 })
+      .jpeg({ quality: 78 })
       .toBuffer(),
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 540 ? 540 : meta.width,
+        width: meta.width > 440 ? 440 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 62 })
+      .jpeg({ quality: 52 })
       .toBuffer(),
   ]);
 
   return {
     displayImage: `data:image/jpeg;base64,${displayBuffer.toString("base64")}`,
-    geminiBuffer,
+    scanBuffer,
   };
 }
 
-async function translatePreparedPanelAccurate(
+async function scanAndTranslatePanel(
   pool: AssistantKey[],
   displayImage: string,
-  geminiBuffer: Buffer,
-  panelNumber: number
+  scanBuffer: Buffer,
+  panelNumber: number,
+  prevContextSnippet: string
 ): Promise<TranslatedPanel> {
-  const promptText = `أنت مترجم مانهوا محترف وذكي. اقرأ كل فقاعة حوار أو عبارة أو نص إنجليزي ظاهر في هذه اللوحة (بما فيها النصوص في أعلى أو وسط أو أسفل اللوحة أو المقطوعة بين لوحتين) وترجمها إلى عربية طبيعية ومفهومة وسلسة تناسب قراءة المانهوا، مع وضع "box_2d" بدقة على النص أو الفقاعة نفسها:
+  const contextLine = prevContextSnippet
+    ? `\nسياق مختصر من اللوحة السابقة (لتكملة أي جملة مقسومة أو الحفاظ على الاتساق): "${prevContextSnippet}"`
+    : "";
+
+  const scanPrompt = `امسح هذه اللوحة بسرعة وبدقة وترجم كل حوار أو نص أو عبارة إنجليزية ظاهرة فيها إلى عربية طبيعية وسلسة كأن المانهوا مترجمة من الأساس (تجنب الترجمة الحرفية الركيكة)، وحدد موقع كل نص عبر "box_2d":[ymin,xmin,ymax,xmax] (0-1000):${contextLine}
+
 أعد JSON فقط:
-[{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"ترجمة عربية طبيعية وسلسة"}]
-إذا لا يوجد نص إنجليزي ظاهر أعد [].`;
+[{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"ترجمة عربية سلسة وطبيعية"}]
+إذا لا يوجد نص أعد [].`;
 
   let bubbles: BubbleItem[] = [];
 
@@ -799,13 +803,13 @@ async function translatePreparedPanelAccurate(
       {
         inlineData: {
           mimeType: "image/jpeg",
-          data: geminiBuffer.toString("base64"),
+          data: scanBuffer.toString("base64"),
         },
       },
-      { text: promptText },
+      { text: scanPrompt },
     ]);
 
-    bubbles = parseBubblesFromBoxOrCoords(geminiRaw);
+    bubbles = parseBubblesFromScanJson(geminiRaw);
   } catch {
     bubbles = [];
   }
@@ -954,7 +958,7 @@ export async function POST(req: NextRequest) {
     const preparedPanels: Array<{
       panelNumber: number;
       displayImage: string;
-      geminiBuffer: Buffer;
+      scanBuffer: Buffer;
     }> = [];
 
     for (const fetched of fetchedBuffers) {
@@ -964,7 +968,7 @@ export async function POST(req: NextRequest) {
       preparedPanels.push({
         panelNumber: preparedPanels.length + 1,
         displayImage: prepared.displayImage,
-        geminiBuffer: prepared.geminiBuffer,
+        scanBuffer: prepared.scanBuffer,
       });
     }
 
@@ -1007,17 +1011,21 @@ export async function POST(req: NextRequest) {
 
     const CONCURRENCY = Math.min(Math.max(pool.length, 1), 4);
     const translatedPanels: TranslatedPanel[] = [];
+    let lastContextSnippet = "";
 
     for (let i = 0; i < preparedPanels.length; i += CONCURRENCY) {
       const chunk = preparedPanels.slice(i, i + CONCURRENCY);
+      const chunkContext = lastContextSnippet;
+
       const chunkResults = await Promise.all(
         chunk.map(async (p) => {
           try {
-            return await translatePreparedPanelAccurate(
+            return await scanAndTranslatePanel(
               pool,
               p.displayImage,
-              p.geminiBuffer,
-              p.panelNumber
+              p.scanBuffer,
+              p.panelNumber,
+              chunkContext
             );
           } catch {
             return {
@@ -1029,7 +1037,15 @@ export async function POST(req: NextRequest) {
           }
         })
       );
+
       translatedPanels.push(...chunkResults);
+
+      const latestCaptions = chunkResults
+        .flatMap((r) => r.captions)
+        .filter(Boolean);
+      if (latestCaptions.length > 0) {
+        lastContextSnippet = latestCaptions.slice(-2).join(" / ").slice(0, 140);
+      }
     }
 
     if (hasAnyTranslatedBubble(translatedPanels)) {
