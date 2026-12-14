@@ -6,7 +6,7 @@ export const maxDuration = 60;
 
 const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const MODEL_FALLBACK = "gemini-2.5-flash";
-const MAX_CHAPTER_PANELS = 14;
+const MAX_CHAPTER_PANELS = 12;
 
 interface AssistantKey {
   id: string;
@@ -140,8 +140,8 @@ function parseBubbles(raw: string): BubbleItem[] {
             if (obj.position === "top") defaultY = 20;
             else if (obj.position === "bottom") defaultY = 80;
 
-            const xPct = clampNumber(obj.xPct ?? obj.x, 15, 85, 50);
-            const yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, defaultY);
+            const xPct = clampNumber(obj.xPct ?? obj.x, 12, 88, 50);
+            const yPct = clampNumber(obj.yPct ?? obj.y, 8, 92, defaultY);
             const rawArabic =
               typeof obj.arabic === "string"
                 ? obj.arabic
@@ -182,7 +182,7 @@ function parseBubbles(raw: string): BubbleItem[] {
   return [
     {
       xPct: 50,
-      yPct: 75,
+      yPct: 50,
       arabic: fallbackCleaned.slice(0, 220),
     },
   ];
@@ -231,7 +231,7 @@ async function callMultiAssistantSmart(
     throw new Error("مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم");
   }
 
-  const maxAttempts = Math.min(pool.length * 2, 5);
+  const maxAttempts = Math.min(pool.length * 2, 4);
   let lastError = "فشل طلب الترجمة من المساعد الذكي";
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -245,18 +245,18 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 14000;
+      assistant.cooldownUntil = Date.now() + 12000;
       if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 14000));
+        await new Promise((r) => setTimeout(r, 12000));
       } else {
-        await new Promise((r) => setTimeout(r, 800));
+        await new Promise((r) => setTimeout(r, 400));
       }
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 5000;
-      await new Promise((r) => setTimeout(r, 1200));
+      assistant.cooldownUntil = Date.now() + 4000;
+      await new Promise((r) => setTimeout(r, 700));
       continue;
     }
 
@@ -591,11 +591,14 @@ async function translatePreparedPanel(
     {
       text: `أنت مترجم مانهوا محترف وذكي جداً.
 النظام الإحداثي للوحة: (0,0) أعلى اليسار و (100,100) أسفل اليمين.
-استخرج كل فقاعة كلام أو نص إنجليزي ظاهر في اللوحة، وترجم كل فقاعة على حدة إلى العربية الطبيعية السلسة والمناسبة لأجواء المانهوا (دون دمج فقاعتين في عنصر واحد).
-حدد لكل فقاعة إحداثيات مركزها بدقة (xPct و yPct) مباشرة على نفس الفقاعة في الصورة.
-أرجع JSON فقط بدون أي شرح أو تنسيق:
+انظر إلى كل فقاعة كلام أو مربع نص أو نص إنجليزي ظاهر داخل الصورة فقط.
+لكل نص/فقاعة:
+1. ضع (xPct و yPct) مباشرة في منتصف الفقاعة الإنجليزية نفسها (وليس في الفراغ أو الزاوية).
+2. إذا كان هناك أكثر من فقاعة في اللوحة، ضع لكل فقاعة عنصراً مستقلاً بإحداثياتها الخاصة.
+3. ترجم النص إلى العربية السلسة والطبيعية بشكل مختصر ودقيق.
+أرجع JSON فقط بدون أي شرح أو markdown:
 [{"xPct":50,"yPct":25,"arabic":"الترجمة العربية"}]
-إذا لم يكن هناك أي نص إنجليزي ظاهر في اللوحة، أرجع [].`,
+إذا لم يكن هناك أي نص إنجليزي ظاهر داخل هذه الصورة، أرجع [].`,
     },
   ]);
 
@@ -794,8 +797,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const paceMs = pool.length > 1 ? 1400 : 3800;
-
     if (streamMode) {
       const encoder = new TextEncoder();
       const readable = new ReadableStream({
@@ -834,10 +835,6 @@ export async function POST(req: NextRequest) {
                   }) + "\n"
                 )
               );
-
-              if (i + 1 < preparedPanels.length) {
-                await new Promise((r) => setTimeout(r, paceMs));
-              }
             }
 
             const translationSummary = finalPanels
@@ -900,10 +897,6 @@ export async function POST(req: NextRequest) {
         p.panelNumber
       );
       translatedPanels.push(translated);
-
-      if (i + 1 < preparedPanels.length) {
-        await new Promise((r) => setTimeout(r, paceMs));
-      }
     }
 
     const translationSummary = translatedPanels
