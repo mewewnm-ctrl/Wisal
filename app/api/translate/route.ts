@@ -12,7 +12,7 @@ const FALLBACK_MODELS = [
 ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
 
 const MAX_CHAPTER_PANELS = 12;
-const GEMINI_TIMEOUT_MS = 15000;
+const GEMINI_TIMEOUT_MS = 11000;
 const IMAGE_TIMEOUT_MS = 6500;
 
 interface AssistantKey {
@@ -205,8 +205,8 @@ function deOverlapBubbles(items: BubbleItem[]): BubbleItem[] {
       const dx = Math.abs(adjustedX - prev.xPct);
       const dy = Math.abs(finalY - prev.yPct);
 
-      if (dx < 28 && dy < 11) {
-        finalY = clampNumber(prev.yPct + 12, 10, 90, finalY);
+      if (dx < 28 && dy < 12) {
+        finalY = clampNumber(prev.yPct + 13, 10, 90, finalY);
       }
     }
 
@@ -384,14 +384,14 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 1200;
-      await new Promise((r) => setTimeout(r, 60));
+      assistant.cooldownUntil = Date.now() + 1000;
+      await new Promise((r) => setTimeout(r, 50));
       continue;
     }
 
     if (res.status >= 500 || res.status === 504) {
-      assistant.cooldownUntil = Date.now() + 600;
-      await new Promise((r) => setTimeout(r, 80));
+      assistant.cooldownUntil = Date.now() + 500;
+      await new Promise((r) => setTimeout(r, 60));
       continue;
     }
 
@@ -814,10 +814,10 @@ async function prepareCleanPanelImage(
       .toBuffer(),
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 320 ? 320 : meta.width,
+        width: meta.width > 340 ? 340 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 42 })
+      .jpeg({ quality: 44 })
       .toBuffer(),
   ]);
 
@@ -839,7 +839,8 @@ async function scanAndTranslatePanel(
     ? `\nالسياق السابق: "${prevContextSnippet}"`
     : "";
 
-  const scanPrompt = `امسح هذه اللوحة (${sourceTitle}) واستخرج كل حوار أو عبارة أو صوت إنجليزي وترجمه إلى عربية طبيعية وسلسة كأن المانهوا مترجمة من الأساس، مع إحداثيات "box_2d":[ymin,xmin,ymax,xmax] (0-1000):${contextLine}
+  const scanPrompt = `امسح هذه اللوحة (${sourceTitle}) والتقط كل حوار أو عبارة أو صوت إنجليزي وترجمه إلى عربية طبيعية وسلسة وواضحة كأن المانهوا مترجمة من الأساس (تجنب الترجمة الحرفية الركيكة)، وحدد موقع كل نص عبر "box_2d":[ymin,xmin,ymax,xmax] (0-1000):${contextLine}
+
 أعد JSON فقط:
 [{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"الترجمة"}]
 إذا لا يوجد نص أعد [].`;
