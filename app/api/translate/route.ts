@@ -83,7 +83,7 @@ function parseCaptions(raw: string): PanelCaption[] {
         );
     }
   } catch {
-    // fallback إذا لم يرجع JSON سليم
+    // fallback
   }
 
   if (!cleaned || /^(لا توجد نصوص|\[\]|no text|none)$/i.test(cleaned)) {
@@ -315,7 +315,7 @@ async function fetchChapterSmart(
         lastStatus = 403;
       }
     } catch {
-      // جرّب البروفايل التالي
+      // try next profile
     }
   }
 
@@ -330,7 +330,7 @@ function extractNextChapterLink(html: string, baseUrl: string): string | null {
     try {
       return new URL(relNext, baseUrl).toString();
     } catch {
-      // تجاهل
+      // ignore
     }
   }
 
@@ -356,7 +356,7 @@ function extractNextChapterLink(html: string, baseUrl: string): string | null {
           foundNext = resolved;
         }
       } catch {
-        // تجاهل
+        // ignore
       }
     }
   });
@@ -459,7 +459,7 @@ function extractAllChapterImages(html: string, baseUrl: string): string[] {
         regularList.push(resolved);
       }
     } catch {
-      // تجاهل الروابط غير الصالحة
+      // ignore invalid url
     }
   }
 
@@ -512,7 +512,7 @@ async function tryFetchImageBuffer(
 
       return { buffer: buf, mimeType: contentType };
     } catch {
-      // جرّب المرجع التالي
+      // try next referer
     }
   }
 
