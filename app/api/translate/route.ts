@@ -1,468 +1,539 @@
-"use client";
+import { NextRequest, NextResponse } from "next/server";
+import * as cheerio from "cheerio";
+import sharp from "sharp";
 
-import { useEffect, useState } from "react";
-import {
-  Languages,
-  Link as LinkIcon,
-  ArrowLeft,
-  ArrowRight,
-  BookOpen,
-  Sparkles,
-  Loader2,
-  ImagePlus,
-} from "lucide-react";
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const MODEL_NAME = "gemini-3.5-flash-lite";
+const MAX_IMAGES = 6;
 
-interface Petal {
-  id: number;
-  left: number;
-  size: number;
-  duration: number;
-  delay: number;
-  drift: number;
-  opacity: number;
+interface PanelCaption {
+  position: "top" | "middle" | "bottom";
+  boxBg: "light" | "dark";
+  arabic: string;
 }
 
-interface PanelItem {
+interface PanelResult {
   panelNumber: number;
   image: string;
   captions: string[];
 }
 
-function SakuraPetals() {
-  const [petals, setPetals] = useState<Petal[]>([]);
-
-  useEffect(() => {
-    const generated: Petal[] = Array.from({ length: 28 }, (_, i) => ({
-      id: i,
-      left: (i * 13 + 5) % 100,
-      size: 12 + (i % 4) * 4,
-      duration: 8 + (i % 5) * 2,
-      delay: -(i % 7) * 1.4,
-      drift: i % 2 === 0 ? 32 : -32,
-      opacity: 0.45 + (i % 3) * 0.15,
-    }));
-    setPetals(generated);
-  }, []);
-
-  return (
-    <div
-      aria-hidden="true"
-      style={{
-        position: "fixed",
-        inset: 0,
-        pointerEvents: "none",
-        overflow: "hidden",
-        zIndex: 1,
-      }}
-    >
-      <style>{`
-        @keyframes sakuraFall {
-          0% {
-            transform: translate3d(0px, -30px, 0px) rotate(0deg);
-          }
-          50% {
-            transform: translate3d(var(--drift), 50vh, 0px) rotate(180deg);
-          }
-          100% {
-            transform: translate3d(calc(var(--drift) * -0.6), 110vh, 0px) rotate(360deg);
-          }
-        }
-      `}</style>
-
-      {petals.map((petal) => (
-        <span
-          key={petal.id}
-          style={
-            {
-              position: "absolute",
-              top: "-28px",
-              left: `${petal.left}%`,
-              width: `${petal.size}px`,
-              height: `${Math.round(petal.size * 0.72)}px`,
-              opacity: petal.opacity,
-              borderRadius: "100% 6px 100% 6px",
-              background:
-                "linear-gradient(135deg, #fbcfe8 0%, #f472b6 65%, #e879f9 100%)",
-              boxShadow: "0 0 10px rgba(244, 114, 182, 0.35)",
-              animation: `sakuraFall ${petal.duration}s linear ${petal.delay}s infinite`,
-              ["--drift" as string]: `${petal.drift}px`,
-            } as React.CSSProperties
-          }
-        />
-      ))}
-    </div>
-  );
+function escapeXml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
 }
 
-function guessNextChapterUrl(currentUrl: string): string | null {
-  try {
-    const parsed = new URL(currentUrl);
-    let updated = false;
+function wrapArabic(text: string, maxChars: number): string[] {
+  const words = text.replace(/\*\*/g, "").trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let current = "";
 
-    if (parsed.searchParams.has("episode_no")) {
-      const currentEp = parseInt(parsed.searchParams.get("episode_no") || "", 10);
-      if (!Number.isNaN(currentEp) && currentEp > 0) {
-        parsed.searchParams.set("episode_no", String(currentEp + 1));
-        updated = true;
-      }
+  for (const w of words) {
+    const next = current ? `${current} ${w}` : w;
+    if (next.length <= maxChars) {
+      current = next;
+    } else {
+      if (current) lines.push(current);
+      current = w;
     }
-
-    const pathPattern = /(episode[-_]?|chapter[-_]?|ch[-_]?|ep[-_]?)(\d+)/i;
-    if (pathPattern.test(parsed.pathname)) {
-      parsed.pathname = parsed.pathname.replace(
-        pathPattern,
-        (_, prefix: string, numStr: string) => {
-          const nextNum = parseInt(numStr, 10) + 1;
-          return `${prefix}${nextNum}`;
-        }
-      );
-      updated = true;
-    }
-
-    if (updated) {
-      return parsed.toString();
-    }
-
-    const full = parsed.toString();
-    const fallbackPattern = /(\/)(\d+)(?!.*\d)/;
-    if (fallbackPattern.test(full)) {
-      return full.replace(fallbackPattern, (_, prefix: string, numStr: string) => {
-        const nextNum = parseInt(numStr, 10) + 1;
-        return `${prefix}${nextNum}`;
-      });
-    }
-
-    return null;
-  } catch {
-    return null;
   }
+  if (current) lines.push(current);
+  return lines.slice(0, 5);
 }
 
-function fileToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () =>
-      typeof reader.result === "string"
-        ? resolve(reader.result)
-        : reject(new Error("تعذر قراءة الصورة"));
-    reader.onerror = () => reject(new Error("تعذر قراءة الصورة"));
-    reader.readAsDataURL(file);
-  });
-}
+function parseCaptions(raw: string): PanelCaption[] {
+  const cleaned = raw
+    .replace(/```json|```/gi, "")
+    .replace(/\*\*/g, "")
+    .trim();
 
-export default function Home() {
-  const [url, setUrl] = useState("");
-  const [nextUrl, setNextUrl] = useState<string | null>(null);
-  const [chapter, setChapter] = useState("");
-  const [translatedText, setTranslatedText] = useState("");
-  const [panels, setPanels] = useState<PanelItem[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  try {
+    const jsonMatch = cleaned.match(/\[[\s\S]*\]/);
+    const targetJson = jsonMatch ? jsonMatch[0] : cleaned;
+    const parsed = JSON.parse(targetJson);
 
-  async function translateChapter(targetUrl?: string, dataImages?: string[]) {
-    const hasImages = Array.isArray(dataImages) && dataImages.length > 0;
-    const finalUrl = (targetUrl ?? url).trim();
-
-    if (!hasImages && !finalUrl) {
-      setError("أدخلي رابط الفصل أو اختاري صور اللوحات أولاً");
-      return;
+    if (Array.isArray(parsed)) {
+      return parsed
+        .map((item): PanelCaption => {
+          const pos: "top" | "middle" | "bottom" =
+            item?.position === "top" || item?.position === "bottom"
+              ? item.position
+              : "middle";
+          const bg: "light" | "dark" =
+            item?.boxBg === "dark" ? "dark" : "light";
+          const arabic =
+            typeof item?.arabic === "string" ? item.arabic.trim() : "";
+          return { position: pos, boxBg: bg, arabic };
+        })
+        .filter(
+          (x) =>
+            x.arabic.length > 0 &&
+            !/^(لا توجد نصوص|no text|none)$/i.test(x.arabic)
+        );
     }
+  } catch {
+    // fallback إذا لم يرجع JSON سليم
+  }
 
-    if (!hasImages) {
-      try {
-        new URL(finalUrl);
-      } catch {
-        setError("الرابط غير صحيح");
-        return;
+  if (
+    !cleaned ||
+    /^(لا توجد نصوص|\[\]|no text|none)$/i.test(cleaned)
+  ) {
+    return [];
+  }
+
+  return [
+    {
+      position: "bottom",
+      boxBg: "dark",
+      arabic: cleaned.slice(0, 220),
+    },
+  ];
+}
+
+async function renderOverlaysOnPanel(
+  imageBuffer: Buffer,
+  captions: PanelCaption[]
+): Promise<string> {
+  const image = sharp(imageBuffer);
+  const meta = await image.metadata();
+  const width = meta.width || 800;
+  const height = meta.height || 1000;
+
+  if (captions.length === 0) {
+    const out = await image.jpeg({ quality: 82 }).toBuffer();
+    return `data:image/jpeg;base64,${out.toString("base64")}`;
+  }
+
+  const fontSize = Math.max(16, Math.min(26, Math.round(width / 30)));
+  const lineHeight = Math.round(fontSize * 1.42);
+  const maxChars = Math.max(22, Math.floor((width * 0.74) / (fontSize * 0.6)));
+  const boxWidth = Math.round(width * 0.82);
+  const boxX = Math.round((width - boxWidth) / 2);
+
+  const svgBlocks = captions
+    .map((cap, idx) => {
+      const lines = wrapArabic(cap.arabic, maxChars);
+      const boxHeight = Math.max(
+        lineHeight + 18,
+        lines.length * lineHeight + 18
+      );
+
+      let baseY = Math.round(height * 0.45 - boxHeight / 2);
+      if (cap.position === "top") {
+        baseY = Math.round(height * 0.12);
+      } else if (cap.position === "bottom") {
+        baseY = Math.round(height * 0.75);
+      }
+
+      const boxY = Math.max(
+        10,
+        Math.min(height - boxHeight - 10, baseY + idx * 12)
+      );
+
+      const fillRect =
+        cap.boxBg === "dark"
+          ? "rgba(12, 11, 16, 0.78)"
+          : "rgba(255, 255, 255, 0.85)";
+      const borderStroke =
+        cap.boxBg === "dark"
+          ? "rgba(192, 132, 252, 0.45)"
+          : "rgba(17, 24, 39, 0.22)";
+      const textColor = cap.boxBg === "dark" ? "#ffffff" : "#111827";
+
+      const textX = boxX + boxWidth - 16;
+      const firstLineY = boxY + 14 + fontSize * 0.85;
+
+      const tspans = lines
+        .map(
+          (line, lIdx) =>
+            `<tspan x="${textX}" y="${firstLineY + lIdx * lineHeight}">${escapeXml(
+              line
+            )}</tspan>`
+        )
+        .join("");
+
+      return `
+        <rect
+          x="${boxX}"
+          y="${boxY}"
+          width="${boxWidth}"
+          height="${boxHeight}"
+          rx="14"
+          ry="14"
+          fill="${fillRect}"
+          stroke="${borderStroke}"
+          stroke-width="1.2"
+        />
+        <text
+          direction="rtl"
+          unicode-bidi="plaintext"
+          text-anchor="end"
+          fill="${textColor}"
+          font-size="${fontSize}"
+          font-weight="700"
+          font-family="Noto Sans Arabic, DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
+        >
+          ${tspans}
+        </text>
+      `;
+    })
+    .join("");
+
+  const svgOverlay = Buffer.from(
+    `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
+      ${svgBlocks}
+    </svg>`
+  );
+
+  const composited = await image
+    .composite([{ input: svgOverlay, top: 0, left: 0 }])
+    .jpeg({ quality: 82 })
+    .toBuffer();
+
+  return `data:image/jpeg;base64,${composited.toString("base64")}`;
+}
+
+async function callGeminiWithRetry(
+  parts: Array<Record<string, unknown>>,
+  retries = 2
+): Promise<string> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${GEMINI_API_KEY}`;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts }],
+      }),
+    });
+
+    if (response.status === 429 || response.status >= 500) {
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        continue;
       }
     }
 
-    if (targetUrl) {
-      setUrl(targetUrl);
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data?.error?.message || "فشل طلب Gemini");
     }
 
-    setLoading(true);
-    setError("");
-    setTranslatedText("");
-    setPanels([]);
-    setNextUrl(null);
+    return (
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p: { text?: string }) => p?.text || "")
+        .join("\n")
+        .trim() || ""
+    );
+  }
+
+  return "";
+}
+
+function extractImageUrls(html: string, baseUrl: string): string[] {
+  const $ = cheerio.load(html);
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  const imgAttrCandidates: string[] = [];
+  $("img").each((_, el) => {
+    const attrs = [
+      $(el).attr("data-url"),
+      $(el).attr("data-src"),
+      $(el).attr("data-lazy-src"),
+      $(el).attr("data-original"),
+      $(el).attr("src"),
+    ];
+    for (const a of attrs) {
+      if (a) imgAttrCandidates.push(a);
+    }
+    const srcset = $(el).attr("srcset");
+    if (srcset) {
+      for (const part of srcset.split(",")) {
+        const u = part.trim().split(/\s+/)[0];
+        if (u) imgAttrCandidates.push(u);
+      }
+    }
+  });
+
+  const normalizedHtml = html.replace(/\\u002F/g, "/").replace(/\\\//g, "/");
+  const regexMatches =
+    normalizedHtml.match(
+      /https?:\/\/[^"'\\\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>]*)?/gi
+    ) || [];
+
+  const allRaw = [...imgAttrCandidates, ...regexMatches];
+
+  const isExcludedAsset = (u: string) =>
+    /logo|icon|avatar|badge|banner|pixel|tracker|sprite|profile|promo|ad|thumb|cover|creator|author/i.test(
+      u
+    );
+
+  const isLikelyPanel = (u: string) =>
+    /webtoon-phinf|comic|episode|viewer|chapter|panel|page|manhwa|manga/i.test(
+      u
+    );
+
+  const likelyPanels: string[] = [];
+  const otherImages: string[] = [];
+
+  for (const raw of allRaw) {
+    const cleaned = raw.replace(/&amp;/g, "&").trim();
+    if (!cleaned || cleaned.startsWith("data:")) continue;
 
     try {
-      const response = await fetch("/api/translate", {
-        method: "POST",
+      const resolved = new URL(cleaned, baseUrl).toString();
+      if (seen.has(resolved)) continue;
+      if (isExcludedAsset(resolved)) continue;
+      seen.add(resolved);
+
+      if (isLikelyPanel(resolved)) {
+        likelyPanels.push(resolved);
+      } else {
+        otherImages.push(resolved);
+      }
+    } catch {
+      // تجاهل الروابط غير الصالحة
+    }
+  }
+
+  for (const u of [...likelyPanels, ...otherImages]) {
+    found.push(u);
+  }
+
+  return found;
+}
+
+async function tryFetchImageBuffer(
+  imgUrl: string,
+  targetUrl: string
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const referers = [
+    targetUrl,
+    "https://m.webtoons.com/",
+    "https://www.webtoons.com/",
+  ];
+
+  for (const ref of referers) {
+    try {
+      const res = await fetch(imgUrl, {
         headers: {
-          "Content-Type": "application/json",
+          "User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          Referer: ref,
         },
-        body: JSON.stringify(
-          hasImages ? { dataImages } : { url: finalUrl }
-        ),
       });
 
-      const data = await response.json();
+      if (!res.ok) continue;
 
-      if (!response.ok) {
-        throw new Error(data.error || "تعذرت ترجمة الفصل");
-      }
+      const contentType = res.headers.get("content-type") || "image/jpeg";
+      if (contentType.includes("text/html")) continue;
 
-      const rawTranslation =
-        typeof data.translation === "string"
-          ? data.translation
-          : typeof data.translatedText === "string"
-          ? data.translatedText
-          : "";
+      const arr = await res.arrayBuffer();
+      const buf = Buffer.from(arr);
+      if (buf.length < 1000) continue;
 
-      const finalTranslation = rawTranslation.replace(/\*\*/g, "").trim();
+      return { buffer: buf, mimeType: contentType };
+    } catch {
+      // جرب المرجع التالي
+    }
+  }
 
-      const receivedPanels: PanelItem[] = Array.isArray(data.panels)
-        ? data.panels.filter(
-            (p: unknown): p is PanelItem =>
-              typeof p === "object" &&
-              p !== null &&
-              typeof (p as PanelItem).image === "string"
+  return null;
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    if (!GEMINI_API_KEY) {
+      return NextResponse.json(
+        { error: "مفتاح GEMINI_API_KEY غير مضبوط في الإعدادات" },
+        { status: 500 }
+      );
+    }
+
+    const body = await req.json();
+    const targetUrl = typeof body?.url === "string" ? body.url.trim() : "";
+    const uploadedDataUrls: string[] = Array.isArray(body?.dataImages)
+      ? body.dataImages
+          .filter(
+            (x: unknown): x is string =>
+              typeof x === "string" && x.startsWith("data:image/")
           )
-        : Array.isArray(data.images)
-        ? data.images
-            .filter(
-              (item: unknown): item is string =>
-                typeof item === "string" && item.length > 0
-            )
-            .map((img, idx) => ({
-              panelNumber: idx + 1,
-              image: img,
-              captions: [],
-            }))
-        : [];
+          .slice(0, MAX_IMAGES)
+      : [];
 
-      if (!finalTranslation && receivedPanels.length === 0) {
-        throw new Error("تم استلام الرد ولكن لم تظهر الترجمة أو الصور.");
-      }
+    const panels: PanelResult[] = [];
+    const summaryParts: string[] = [];
+    let pageTitle = "الفصل المترجم";
 
-      setChapter(data.title || "الفصل المترجم");
-      setTranslatedText(finalTranslation);
-      setPanels(receivedPanels);
-      if (!hasImages) {
-        setNextUrl(
-          typeof data.nextChapterUrl === "string" && data.nextChapterUrl
-            ? data.nextChapterUrl
-            : guessNextChapterUrl(finalUrl)
+    if (uploadedDataUrls.length > 0) {
+      pageTitle = "لوحات مرفوعة للترجمة";
+      for (let i = 0; i < uploadedDataUrls.length; i++) {
+        const match = uploadedDataUrls[i].match(
+          /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/
+        );
+        if (!match) continue;
+        const mimeType = match[1];
+        const rawBuffer = Buffer.from(match[2], "base64");
+
+        const geminiRaw = await callGeminiWithRetry([
+          {
+            inlineData: {
+              mimeType,
+              data: rawBuffer.toString("base64"),
+            },
+          },
+          {
+            text: `افحص هذه اللوحة من المانهوا بدقة واستخرج أي كلام أو حوار أو نص إنجليزي وترجمه إلى العربية الطبيعية.
+أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
+[{"position":"top" | "middle" | "bottom","boxBg":"light" | "dark","arabic":"الترجمة العربية"}]
+إذا لم يكن هناك أي نص إنجليزي أو حوار على الإطلاق في اللوحة، أرجع [].`,
+          },
+        ]);
+
+        const captions = parseCaptions(geminiRaw);
+        const panelNumber = panels.length + 1;
+        const renderedDataUrl = await renderOverlaysOnPanel(rawBuffer, captions);
+
+        panels.push({
+          panelNumber,
+          image: renderedDataUrl,
+          captions: captions.map((c) => c.arabic),
+        });
+
+        summaryParts.push(
+          captions.length > 0
+            ? `اللوحة ${panelNumber}:\n${captions.map((c) => c.arabic).join("\n")}`
+            : `اللوحة ${panelNumber}:\nلا توجد نصوص ظاهرة`
         );
       }
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "حدث خطأ غير متوقع"
-      );
-    } finally {
-      setLoading(false);
+    } else {
+      if (!targetUrl) {
+        return NextResponse.json(
+          { error: "يرجى إدخال رابط الفصل أو اختيار صور للترجمة" },
+          { status: 400 }
+        );
+      }
+
+      const pageRes = await fetch(targetUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+          Referer: "https://m.webtoons.com/",
+        },
+      });
+
+      if (!pageRes.ok) {
+        return NextResponse.json(
+          { error: `تعذر الوصول لصفحة الفصل (${pageRes.status})` },
+          { status: 502 }
+        );
+      }
+
+      const html = await pageRes.text();
+      const $ = cheerio.load(html);
+      pageTitle =
+        $("meta[property='og:title']").attr("content")?.trim() ||
+        $("title").text().trim() ||
+        "الفصل المترجم";
+
+      const allImageUrls = extractImageUrls(html, targetUrl);
+      if (allImageUrls.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              "لم يتم العثور على صور اللوحات في صفحة الفصل؛ يمكنكِ رفع صور اللوحات مباشرة لترجمتها.",
+          },
+          { status: 404 }
+        );
+      }
+
+      for (
+        let i = 0;
+        i < allImageUrls.length && panels.length < MAX_IMAGES;
+        i++
+      ) {
+        const fetched = await tryFetchImageBuffer(allImageUrls[i], targetUrl);
+        if (!fetched) continue;
+
+        const { buffer: rawBuffer, mimeType } = fetched;
+
+        let meta;
+        try {
+          meta = await sharp(rawBuffer).metadata();
+        } catch {
+          continue;
+        }
+
+        if (!meta.width || !meta.height || meta.width < 150 || meta.height < 150) {
+          continue;
+        }
+
+        const geminiRaw = await callGeminiWithRetry([
+          {
+            inlineData: {
+              mimeType,
+              data: rawBuffer.toString("base64"),
+            },
+          },
+          {
+            text: `افحص هذه اللوحة من المانهوا بدقة واستخرج أي كلام أو حوار أو نص إنجليزي وترجمه إلى العربية الطبيعية.
+أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
+[{"position":"top" | "middle" | "bottom","boxBg":"light" | "dark","arabic":"الترجمة العربية"}]
+إذا لم يكن هناك أي نص إنجليزي أو حوار على الإطلاق في اللوحة، أرجع [].`,
+          },
+        ]);
+
+        const captions = parseCaptions(geminiRaw);
+        const panelNumber = panels.length + 1;
+        const renderedDataUrl = await renderOverlaysOnPanel(rawBuffer, captions);
+
+        panels.push({
+          panelNumber,
+          image: renderedDataUrl,
+          captions: captions.map((c) => c.arabic),
+        });
+
+        summaryParts.push(
+          captions.length > 0
+            ? `اللوحة ${panelNumber}:\n${captions.map((c) => c.arabic).join("\n")}`
+            : `اللوحة ${panelNumber}:\nلا توجد نصوص ظاهرة`
+        );
+      }
+
+      if (panels.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              "هذا المصدر (مثل Webtoon) يحجب سحب صور اللوحات تلقائيًا من الخادم؛ جرّبي رابطًا من مصدر غير محجوب أو اختاري صور اللوحات من جهازكِ مباشرة لترجمتها.",
+          },
+          { status: 502 }
+        );
+      }
     }
+
+    return NextResponse.json(
+      {
+        title: pageTitle,
+        translation: summaryParts.join("\n\n"),
+        images: panels.map((p) => p.image),
+        panels,
+      },
+      { status: 200 }
+    );
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error: err instanceof Error ? err.message : "حدث خطأ أثناء معالجة الفصل",
+      },
+      { status: 500 }
+    );
   }
-
-  async function handleFilesSelected(e: React.ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files || []).slice(0, 6);
-    if (files.length === 0) return;
-
-    try {
-      const dataUrls = await Promise.all(files.map(fileToDataUrl));
-      await translateChapter(undefined, dataUrls);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "تعذر قراءة الصور المختارة");
-    } finally {
-      e.target.value = "";
-    }
-  }
-
-  async function nextChapter() {
-    const candidateNext = nextUrl || guessNextChapterUrl(url);
-
-    if (!candidateNext) {
-      setTranslatedText("");
-      setPanels([]);
-      setChapter("");
-      setError("ضعي رابط الفصل التالي للمتابعة");
-      window.scrollTo({ top: 0, behavior: "auto" });
-      return;
-    }
-
-    window.scrollTo({ top: 0, behavior: "auto" });
-    await translateChapter(candidateNext);
-  }
-
-  return (
-    <main
-      dir="rtl"
-      style={{ backgroundColor: "#0c0b10", color: "#ffffff" }}
-      className="relative min-h-screen bg-[#0c0b10] text-white"
-    >
-      <SakuraPetals />
-
-      <header className="relative z-10 border-b border-white/10 px-6 py-5">
-        <div className="mx-auto flex max-w-5xl items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="rounded-xl bg-purple-600 p-2.5">
-              <Languages size={23} />
-            </div>
-            <div>
-              <h1 className="text-2xl font-bold tracking-wide">
-                وِصال
-              </h1>
-              <p className="text-xs text-gray-400">
-                عالم المانهوا بلغتك
-              </p>
-            </div>
-          </div>
-
-          <span className="rounded-full border border-purple-500/30 px-4 py-2 text-xs text-purple-300">
-            ترجمة ذكية
-          </span>
-        </div>
-      </header>
-
-      <section className="relative z-10 mx-auto max-w-3xl px-5 pb-20 pt-24">
-        <div className="mb-10 text-center">
-          <div className="mb-6 inline-flex rounded-full border border-purple-500/30 bg-purple-500/10 px-4 py-2 text-sm text-purple-300">
-            <Sparkles size={16} className="ml-2" />
-            اقرأ المانهوا بلغتك
-          </div>
-
-          <h2 className="mb-5 text-4xl font-extrabold leading-tight md:text-6xl">
-            قصتك المفضلة،
-            <span className="block text-purple-400">
-              بلغتك أنت.
-            </span>
-          </h2>
-
-          <p className="mx-auto max-w-xl leading-8 text-gray-400">
-            أدخلي رابط فصل المانهوا أو اختاري صور اللوحات مباشرة،
-            وسيقرأ وِصال الحوارات بدقة ويترجمها لكِ بسلاسة.
-          </p>
-        </div>
-
-        <div className="rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 shadow-2xl md:p-8">
-          <label className="mb-3 block text-sm font-semibold text-gray-200">
-            رابط الفصل
-          </label>
-
-          <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-[#0e0d13] px-4 py-4 focus-within:border-purple-500">
-            <LinkIcon className="shrink-0 text-purple-400" size={20} />
-
-            <input
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") translateChapter();
-              }}
-              placeholder="https://..."
-              className="w-full bg-transparent text-sm text-white outline-none placeholder:text-gray-600"
-              dir="ltr"
-            />
-          </div>
-
-          <div className="mt-4 flex flex-col gap-3 sm:flex-row">
-            <button
-              onClick={() => translateChapter()}
-              disabled={loading}
-              className="flex flex-1 items-center justify-center gap-3 rounded-2xl bg-purple-600 py-4 font-bold transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {loading ? (
-                <>
-                  <Loader2 className="animate-spin" size={20} />
-                  جارٍ تجهيز الفصل...
-                </>
-              ) : (
-                <>
-                  <Languages size={20} />
-                  ابدأ الترجمة
-                </>
-              )}
-            </button>
-
-            <label className="flex cursor-pointer items-center justify-center gap-2 rounded-2xl border border-purple-500/30 bg-purple-500/10 px-5 py-4 text-sm font-semibold text-purple-200 transition hover:bg-purple-500/20">
-              <ImagePlus size={19} />
-              <span>ترجمة صور مباشرة</span>
-              <input
-                type="file"
-                accept="image/*"
-                multiple
-                onChange={handleFilesSelected}
-                className="hidden"
-                disabled={loading}
-              />
-            </label>
-          </div>
-
-          {error && (
-            <p className="mt-4 rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-center text-sm text-red-300">
-              {error}
-            </p>
-          )}
-        </div>
-
-        {(panels.length > 0 || translatedText) && (
-          <section className="mt-8 rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 md:p-8">
-            <div className="mb-6 flex items-center gap-3 border-b border-white/10 pb-5">
-              <BookOpen className="text-purple-400" size={24} />
-              <h3 className="text-xl font-bold">{chapter}</h3>
-            </div>
-
-            {panels.length > 0 && (
-              <div className="mb-8 flex flex-col items-center gap-6">
-                {panels.map((panel, index) => (
-                  <div
-                    key={index}
-                    className="w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13]"
-                  >
-                    <img
-                      src={panel.image}
-                      alt={`لوحة ${panel.panelNumber} مترجمة`}
-                      referrerPolicy="no-referrer"
-                      className="w-full object-contain"
-                    />
-                    {panel.captions.length > 0 && (
-                      <div className="border-t border-white/10 bg-[#13111a] px-4 py-3 text-right text-sm leading-7 text-purple-100">
-                        {panel.captions.map((line, cIdx) => (
-                          <p key={cIdx}>{line}</p>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {translatedText && (
-              <article className="whitespace-pre-wrap rounded-2xl border border-white/10 bg-[#0e0d13] p-5 text-right leading-9 text-gray-200">
-                {translatedText}
-              </article>
-            )}
-
-            <div className="mt-8 flex justify-between gap-3">
-              <button
-                onClick={() => {
-                  setTranslatedText("");
-                  setPanels([]);
-                  setChapter("");
-                }}
-                className="flex items-center gap-2 rounded-xl border border-white/10 px-5 py-3 text-sm hover:bg-white/5"
-              >
-                <ArrowRight size={18} />
-                السابق
-              </button>
-
-              <button
-                onClick={nextChapter}
-                disabled={loading}
-                className="flex items-center gap-2 rounded-xl bg-purple-600 px-5 py-3 text-sm font-bold hover:bg-purple-500 disabled:opacity-60"
-              >
-                التالي
-                <ArrowLeft size={18} />
-              </button>
-            </div>
-          </section>
-        )}
-
-        <div className="mt-12 text-center text-xs text-gray-600">
-          وِصال © 2026 — صُنع لعشاق المانهوا
-        </div>
-      </section>
-    </main>
-  );
 }
