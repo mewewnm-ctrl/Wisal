@@ -7,7 +7,7 @@ export const maxDuration = 60;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const MODEL_NAME = "gemini-3.5-flash-lite";
 const MAX_CHAPTER_PANELS = 12;
-const BATCH_SIZE = 1;
+const DELAY_BETWEEN_PANELS_MS = 4200;
 
 interface BubbleItem {
   xPct: number;
@@ -21,6 +21,21 @@ interface TranslatedPanel {
   captions: string[];
   bubbles: BubbleItem[];
 }
+
+interface ChapterCacheEntry {
+  title: string;
+  nextChapterUrl: string | null;
+  panels: TranslatedPanel[];
+  updatedAt: number;
+}
+
+const globalForWisal = globalThis as typeof globalThis & {
+  __wisalChapterCache?: Map<string, ChapterCacheEntry>;
+};
+
+const chapterCache =
+  globalForWisal.__wisalChapterCache || new Map<string, ChapterCacheEntry>();
+globalForWisal.__wisalChapterCache = chapterCache;
 
 function clampNumber(
   val: unknown,
@@ -60,7 +75,7 @@ function parseBubbles(raw: string): BubbleItem[] {
             if (obj.position === "top") defaultY = 20;
             else if (obj.position === "bottom") defaultY = 80;
 
-            const xPct = clampNumber(obj.xPct ?? obj.x, 18, 82, 50);
+            const xPct = clampNumber(obj.xPct ?? obj.x, 15, 85, 50);
             const yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, defaultY);
             const rawArabic =
               typeof obj.arabic === "string"
@@ -443,10 +458,10 @@ async function prepareCleanPanelImage(
 
   const geminiBuffer = await sharp(rawBuffer)
     .resize({
-      width: meta.width > 720 ? 720 : meta.width,
+      width: meta.width > 640 ? 640 : meta.width,
       withoutEnlargement: true,
     })
-    .jpeg({ quality: 75 })
+    .jpeg({ quality: 72 })
     .toBuffer();
 
   return {
@@ -455,40 +470,26 @@ async function prepareCleanPanelImage(
   };
 }
 
-async function processSinglePanel(
-  imgUrl: string,
-  targetUrl: string,
-  panelNumber: number,
-  shouldTranslate: boolean
-): Promise<TranslatedPanel | null> {
-  const fetched = await tryFetchImageBuffer(imgUrl, targetUrl);
-  if (!fetched) return null;
-
-  const prepared = await prepareCleanPanelImage(fetched.buffer);
-  if (!prepared) return null;
-
-  if (!shouldTranslate) {
-    return {
-      panelNumber,
-      image: prepared.displayImage,
-      captions: [],
-      bubbles: [],
-    };
-  }
-
+async function translatePreparedPanel(
+  displayImage: string,
+  geminiBuffer: Buffer,
+  panelNumber: number
+): Promise<TranslatedPanel> {
   const geminiRaw = await callGeminiWithRetry([
     {
       inlineData: {
         mimeType: "image/jpeg",
-        data: prepared.geminiBuffer.toString("base64"),
+        data: geminiBuffer.toString("base64"),
       },
     },
     {
-      text: `أنت مترجم مانهوا محترف وسريع. استخرج كل فقاعة كلام أو نص إنجليزي ظاهر في اللوحة وترجم كل فقاعة على حدة إلى العربية الطبيعية السلسة (بدون دمج فقاعتين في عنصر واحد).
-حدد لكل فقاعة موقعها التقريبي كنسبة مئوية من 0 إلى 100 من عرض اللوحة (xPct) وارتفاعها (yPct).
-أرجع JSON فقط بدون أي شرح أو تنسيق:
-[{"xPct":50,"yPct":25,"arabic":"ترجمة الفقاعة"}]
-إذا لم يكن هناك أي نص إنجليزي ظاهر، أرجع [].`,
+      text: `أنت مترجم مانهوا فائق الدقة والسرعة.
+النظام الإحداثي للوحة: (0,0) أعلى اليسار و (100,100) أسفل اليمين.
+استخرج كل فقاعة كلام أو نص إنجليزي ظاهر في اللوحة، وترجم كل فقاعة على حدة إلى العربية الطبيعية السلسة (دون دمج فقاعتين في عنصر واحد).
+ضع لكل فقاعة مركزها التقريبي بدقة (xPct و yPct) مباشرة على نفس الفقاعة في الصورة.
+أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
+[{"xPct":50,"yPct":25,"arabic":"الترجمة العربية"}]
+إذا لم يكن هناك أي نص إنجليزي ظاهر في اللوحة، أرجع [].`,
     },
   ]);
 
@@ -496,7 +497,7 @@ async function processSinglePanel(
 
   return {
     panelNumber,
-    image: prepared.displayImage,
+    image: displayImage,
     captions: bubbles.map((b) => b.arabic),
     bubbles,
   };
@@ -507,7 +508,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const targetUrl = typeof body?.url === "string" ? body.url.trim() : "";
     const mode = body?.mode === "fetch" ? "fetch" : "broadcast";
-    const shouldTranslate = mode === "broadcast";
+    const streamMode = body?.stream === true && mode === "broadcast";
 
     if (!targetUrl) {
       return NextResponse.json(
@@ -516,10 +517,81 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (shouldTranslate && !GEMINI_API_KEY) {
+    if (mode === "broadcast" && !GEMINI_API_KEY) {
       return NextResponse.json(
         { error: "مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم" },
         { status: 500 }
+      );
+    }
+
+    const cached = chapterCache.get(targetUrl);
+    if (
+      cached &&
+      mode === "broadcast" &&
+      cached.panels.length > 0 &&
+      cached.panels.some((p) => p.bubbles.length > 0 || p.captions.length > 0)
+    ) {
+      const translationSummary = cached.panels
+        .map((p) =>
+          p.captions.length > 0
+            ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
+            : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
+        )
+        .join("\n\n");
+
+      if (streamMode) {
+        const encoder = new TextEncoder();
+        const readable = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                JSON.stringify({
+                  type: "meta",
+                  title: cached.title,
+                  nextChapterUrl: cached.nextChapterUrl,
+                  totalPanels: cached.panels.length,
+                }) + "\n"
+              )
+            );
+
+            for (const panel of cached.panels) {
+              controller.enqueue(
+                encoder.encode(
+                  JSON.stringify({ type: "panel", panel }) + "\n"
+                )
+              );
+            }
+
+            controller.enqueue(
+              encoder.encode(
+                JSON.stringify({
+                  type: "done",
+                  translation: translationSummary,
+                }) + "\n"
+              )
+            );
+            controller.close();
+          },
+        });
+
+        return new Response(readable, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Cache-Control": "no-cache",
+          },
+        });
+      }
+
+      return NextResponse.json(
+        {
+          title: cached.title,
+          nextChapterUrl: cached.nextChapterUrl,
+          translation: translationSummary,
+          images: cached.panels.map((p) => p.image),
+          panels: cached.panels,
+        },
+        { status: 200 }
       );
     }
 
@@ -558,28 +630,27 @@ export async function POST(req: NextRequest) {
     }
 
     const candidateUrls = allImageUrls.slice(0, MAX_CHAPTER_PANELS);
-    const panels: TranslatedPanel[] = [];
+    const preparedPanels: Array<{
+      panelNumber: number;
+      displayImage: string;
+      geminiBuffer: Buffer;
+    }> = [];
 
-    for (let i = 0; i < candidateUrls.length; i += BATCH_SIZE) {
-      const batch = candidateUrls.slice(i, i + BATCH_SIZE);
-      const batchResults = await Promise.all(
-        batch.map((imgUrl, idx) =>
-          processSinglePanel(imgUrl, targetUrl, i + idx + 1, shouldTranslate)
-        )
-      );
+    for (let i = 0; i < candidateUrls.length; i++) {
+      const fetched = await tryFetchImageBuffer(candidateUrls[i], targetUrl);
+      if (!fetched) continue;
 
-      for (const item of batchResults) {
-        if (item) {
-          panels.push(item);
-        }
-      }
+      const prepared = await prepareCleanPanelImage(fetched.buffer);
+      if (!prepared) continue;
 
-      if (shouldTranslate && i + BATCH_SIZE < candidateUrls.length) {
-        await new Promise((r) => setTimeout(r, 4200));
-      }
+      preparedPanels.push({
+        panelNumber: preparedPanels.length + 1,
+        displayImage: prepared.displayImage,
+        geminiBuffer: prepared.geminiBuffer,
+      });
     }
 
-    if (panels.length === 0) {
+    if (preparedPanels.length === 0) {
       return NextResponse.json(
         {
           error:
@@ -589,29 +660,165 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    panels.sort((a, b) => a.panelNumber - b.panelNumber);
-    const reindexedPanels = panels.map((p, index) => ({
-      ...p,
-      panelNumber: index + 1,
-    }));
+    if (mode === "fetch") {
+      const fetchPanels: TranslatedPanel[] = preparedPanels.map((p) => ({
+        panelNumber: p.panelNumber,
+        image: p.displayImage,
+        captions: [],
+        bubbles: [],
+      }));
 
-    const translationSummary = shouldTranslate
-      ? reindexedPanels
-          .map((p) =>
-            p.captions.length > 0
-              ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
-              : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
-          )
-          .join("\n\n")
-      : "";
+      chapterCache.set(targetUrl, {
+        title: pageTitle,
+        nextChapterUrl,
+        panels: fetchPanels,
+        updatedAt: Date.now(),
+      });
+
+      return NextResponse.json(
+        {
+          title: pageTitle,
+          nextChapterUrl,
+          translation: "",
+          images: fetchPanels.map((p) => p.image),
+          panels: fetchPanels,
+        },
+        { status: 200 }
+      );
+    }
+
+    if (streamMode) {
+      const encoder = new TextEncoder();
+      const readable = new ReadableStream({
+        async start(controller) {
+          const finalPanels: TranslatedPanel[] = [];
+
+          try {
+            controller.enqueue(
+              encoder.encode(
+                JSON.stringify({
+                  type: "meta",
+                  title: pageTitle,
+                  nextChapterUrl,
+                  totalPanels: preparedPanels.length,
+                }) + "\n"
+              )
+            );
+
+            for (let i = 0; i < preparedPanels.length; i++) {
+              const p = preparedPanels[i];
+              const translated = await translatePreparedPanel(
+                p.displayImage,
+                p.geminiBuffer,
+                p.panelNumber
+              );
+              finalPanels.push(translated);
+
+              controller.enqueue(
+                encoder.encode(
+                  JSON.stringify({
+                    type: "panel",
+                    panel: translated,
+                    progress: i + 1,
+                    total: preparedPanels.length,
+                  }) + "\n"
+                )
+              );
+
+              if (i + 1 < preparedPanels.length) {
+                await new Promise((r) =>
+                  setTimeout(r, DELAY_BETWEEN_PANELS_MS)
+                );
+              }
+            }
+
+            const translationSummary = finalPanels
+              .map((p) =>
+                p.captions.length > 0
+                  ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
+                  : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
+              )
+              .join("\n\n");
+
+            chapterCache.set(targetUrl, {
+              title: pageTitle,
+              nextChapterUrl,
+              panels: finalPanels,
+              updatedAt: Date.now(),
+            });
+
+            controller.enqueue(
+              encoder.encode(
+                JSON.stringify({
+                  type: "done",
+                  translation: translationSummary,
+                }) + "\n"
+              )
+            );
+            controller.close();
+          } catch (streamErr) {
+            controller.enqueue(
+              encoder.encode(
+                JSON.stringify({
+                  type: "error",
+                  error:
+                    streamErr instanceof Error
+                      ? streamErr.message
+                      : "حدث خطأ أثناء البث",
+                }) + "\n"
+              )
+            );
+            controller.close();
+          }
+        },
+      });
+
+      return new Response(readable, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/x-ndjson; charset=utf-8",
+          "Cache-Control": "no-cache",
+        },
+      });
+    }
+
+    const translatedPanels: TranslatedPanel[] = [];
+    for (let i = 0; i < preparedPanels.length; i++) {
+      const p = preparedPanels[i];
+      const translated = await translatePreparedPanel(
+        p.displayImage,
+        p.geminiBuffer,
+        p.panelNumber
+      );
+      translatedPanels.push(translated);
+
+      if (i + 1 < preparedPanels.length) {
+        await new Promise((r) => setTimeout(r, DELAY_BETWEEN_PANELS_MS));
+      }
+    }
+
+    const translationSummary = translatedPanels
+      .map((p) =>
+        p.captions.length > 0
+          ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
+          : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
+      )
+      .join("\n\n");
+
+    chapterCache.set(targetUrl, {
+      title: pageTitle,
+      nextChapterUrl,
+      panels: translatedPanels,
+      updatedAt: Date.now(),
+    });
 
     return NextResponse.json(
       {
         title: pageTitle,
         nextChapterUrl,
         translation: translationSummary,
-        images: reindexedPanels.map((p) => p.image),
-        panels: reindexedPanels,
+        images: translatedPanels.map((p) => p.image),
+        panels: translatedPanels,
       },
       { status: 200 }
     );
