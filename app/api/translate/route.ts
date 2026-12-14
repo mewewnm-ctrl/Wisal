@@ -6,8 +6,8 @@ export const maxDuration = 60;
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const MODEL_NAME = "gemini-3.5-flash-lite";
-const MAX_CHAPTER_PANELS = 22;
-const BATCH_SIZE = 3;
+const MAX_CHAPTER_PANELS = 12;
+const BATCH_SIZE = 1;
 
 interface BubbleItem {
   xPct: number;
@@ -125,7 +125,7 @@ async function callGeminiWithRetry(
 
     if (response.status === 429 || response.status >= 500) {
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, 2500 * (attempt + 1)));
         continue;
       }
     }
@@ -575,7 +575,7 @@ export async function POST(req: NextRequest) {
       }
 
       if (shouldTranslate && i + BATCH_SIZE < candidateUrls.length) {
-        await new Promise((r) => setTimeout(r, 450));
+        await new Promise((r) => setTimeout(r, 4200));
       }
     }
 
