@@ -12,6 +12,7 @@ interface AssistantKey {
   apiKey: string;
   model: string;
   cooldownUntil: number;
+  inFlight: number;
 }
 
 interface BubbleItem {
@@ -84,21 +85,30 @@ function getAssistantPool(): AssistantKey[] {
     apiKey,
     model: MODEL_PRIMARY,
     cooldownUntil: 0,
+    inFlight: 0,
   }));
 
   globalForWisal.__wisalAssistants = built;
   return built;
 }
 
-function pickNextAssistant(pool: AssistantKey[]): AssistantKey {
+function pickBestAssistant(pool: AssistantKey[]): AssistantKey {
   const now = Date.now();
   const available = pool.filter((a) => a.cooldownUntil <= now);
   const candidates = available.length > 0 ? available : pool;
 
+  const sorted = [...candidates].sort((a, b) => {
+    if (a.inFlight !== b.inFlight) return a.inFlight - b.inFlight;
+    return a.cooldownUntil - b.cooldownUntil;
+  });
+
   const currentIdx = globalForWisal.__wisalRoundRobinIdx ?? 0;
-  const chosen = candidates[currentIdx % candidates.length];
   globalForWisal.__wisalRoundRobinIdx = currentIdx + 1;
-  return chosen;
+
+  // إذا تساوى الضغط بين أكثر من مساعد، نختار بالتناوب بينهم بشكل منظم
+  const lowestLoad = sorted[0].inFlight;
+  const leastBusy = sorted.filter((item) => item.inFlight === lowestLoad);
+  return leastBusy[currentIdx % leastBusy.length];
 }
 
 function clampNumber(
@@ -130,9 +140,8 @@ function deOverlapBubbles(items: BubbleItem[]): BubbleItem[] {
   const placed: BubbleItem[] = [];
 
   for (const bubble of sorted) {
-    const adjustedY = clampNumber(bubble.yPct, 10, 90, 50);
-    let finalY = adjustedY;
     const adjustedX = clampNumber(bubble.xPct, 16, 84, 50);
+    let finalY = clampNumber(bubble.yPct, 10, 90, 50);
 
     for (const prev of placed) {
       const dx = Math.abs(adjustedX - prev.xPct);
@@ -244,34 +253,39 @@ async function callGeminiOnAssistant(
   parts: Array<Record<string, unknown>>
 ): Promise<{ ok: boolean; status: number; text: string; errorMsg?: string }> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${assistant.model}:generateContent?key=${assistant.apiKey}`;
+  assistant.inFlight += 1;
 
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts }],
-    }),
-  });
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts }],
+      }),
+    });
 
-  const data = await response.json().catch(() => ({}));
+    const data = await response.json().catch(() => ({}));
 
-  if (!response.ok) {
-    return {
-      ok: false,
-      status: response.status,
-      text: "",
-      errorMsg:
-        data?.error?.message || `فشل طلب الترجمة (${response.status})`,
-    };
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        text: "",
+        errorMsg:
+          data?.error?.message || `فشل طلب الترجمة (${response.status})`,
+      };
+    }
+
+    const text =
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p: { text?: string }) => p?.text || "")
+        .join("\n")
+        .trim() || "";
+
+    return { ok: true, status: response.status, text };
+  } finally {
+    assistant.inFlight = Math.max(0, assistant.inFlight - 1);
   }
-
-  const text =
-    data?.candidates?.[0]?.content?.parts
-      ?.map((p: { text?: string }) => p?.text || "")
-      .join("\n")
-      .trim() || "";
-
-  return { ok: true, status: response.status, text };
 }
 
 async function callMultiAssistantSmart(
@@ -282,11 +296,11 @@ async function callMultiAssistantSmart(
     throw new Error("مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم");
   }
 
-  const maxAttempts = Math.min(pool.length * 2, 6);
+  const maxAttempts = Math.min(pool.length * 2, 8);
   let lastError = "فشل طلب الترجمة من المساعد الذكي";
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const assistant = pickNextAssistant(pool);
+    const assistant = pickBestAssistant(pool);
     const res = await callGeminiOnAssistant(assistant, parts);
 
     if (res.ok) {
@@ -296,18 +310,18 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 4000;
+      assistant.cooldownUntil = Date.now() + 3500;
       if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 4000));
+        await new Promise((r) => setTimeout(r, 3500));
       } else {
-        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 80));
       }
       continue;
     }
 
     if (res.status >= 500) {
       assistant.cooldownUntil = Date.now() + 1500;
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 200));
       continue;
     }
 
@@ -632,7 +646,7 @@ async function translatePreparedPanelAccurate(
   geminiBuffer: Buffer,
   panelNumber: number
 ): Promise<TranslatedPanel> {
-  const promptText = `أنت مترجم مانهوا محترف ودقيق جداً.
+  const promptText = `أنت مترجم مانهوا محترف وخبير في صياغة الحوارات العربية الطبيعية.
 افحص هذه اللوحة كاملة من أول سطر في الأعلى إلى آخر سطر في الأسفل (بما في ذلك أسفل الصورة):
 1. استخرج كل فقاعة كلام أو مربع نص أو عبارة إنجليزية ظاهرة فعلياً في الصورة ولا تترك أي فقاعة في الأسفل.
 2. أعطِ لكل فقاعة مستقلة "box_2d": [ymin, xmin, ymax, xmax] على مقياس من 0 إلى 1000 يحيط بالفقاعة نفسها.
@@ -654,7 +668,6 @@ async function translatePreparedPanelAccurate(
       { text: promptText },
     ]);
   } catch {
-    // محاولة ثانية سريعة إذا تعثر الطلب الأول
     geminiRaw = await callMultiAssistantSmart(pool, [
       {
         inlineData: {
@@ -717,7 +730,7 @@ async function prefetchChapterInBackground(targetUrl: string) {
       });
     }
   } catch {
-    // تجاهل أخطاء التحضير المسبق في الخلفية
+    // ignore background prefetch error
   }
 }
 
@@ -915,7 +928,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const CONCURRENCY = Math.min(Math.max(pool.length, 1), 3);
+    const CONCURRENCY = Math.min(Math.max(pool.length, 1), 4);
 
     if (streamMode) {
       const encoder = new TextEncoder();
