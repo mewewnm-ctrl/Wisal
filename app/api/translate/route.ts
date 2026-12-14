@@ -5,8 +5,8 @@ import sharp from "sharp";
 export const maxDuration = 60;
 
 const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-const MAX_CHAPTER_PANELS = 16;
-const GEMINI_TIMEOUT_MS = 13500;
+const MAX_CHAPTER_PANELS = 12;
+const GEMINI_TIMEOUT_MS = 13000;
 const IMAGE_TIMEOUT_MS = 6500;
 
 interface AssistantKey {
@@ -239,7 +239,7 @@ function parseBubblesFromScanJson(raw: string): BubbleItem[] {
           if (!arabic) return;
 
           let xPct = 50;
-          let yPct = Math.min(85, 18 + idx * 18);
+          let yPct = Math.min(85, 20 + idx * 20);
 
           if (Array.isArray(obj.box_2d) && obj.box_2d.length >= 4) {
             const ymin = Number(obj.box_2d[0]);
@@ -270,7 +270,22 @@ function parseBubblesFromScanJson(raw: string): BubbleItem[] {
       }
     }
   } catch {
-    // fallback if JSON is truncated
+    // fallback below
+  }
+
+  const lines = cleaned
+    .split(/\n+/)
+    .map((l) => sanitizeArabicText(l))
+    .filter((l) => /[\u0600-\u06FF]/.test(l) && l.length >= 2);
+
+  if (lines.length > 0) {
+    return deOverlapBubbles(
+      lines.slice(0, 5).map((arabic, idx) => ({
+        xPct: 50,
+        yPct: Math.min(85, 22 + idx * 18),
+        arabic,
+      }))
+    );
   }
 
   return [];
@@ -769,17 +784,17 @@ async function prepareCleanPanelImage(
   const [displayBuffer, scanBuffer] = await Promise.all([
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 900 ? 900 : meta.width,
+        width: meta.width > 860 ? 860 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 80 })
+      .jpeg({ quality: 78 })
       .toBuffer(),
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 460 ? 460 : meta.width,
+        width: meta.width > 400 ? 400 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 55 })
+      .jpeg({ quality: 48 })
       .toBuffer(),
   ]);
 
@@ -798,40 +813,30 @@ async function scanAndTranslatePanel(
   prevContextSnippet: string
 ): Promise<TranslatedPanel> {
   const contextLine = prevContextSnippet
-    ? `\nالسياق السابق للفصل: "${prevContextSnippet}"`
+    ? `\nالسياق السابق: "${prevContextSnippet}"`
     : "";
 
-  const primaryScanPrompt = `أنت محرك مسح وترجمة فوري واحترافي للمانهوا (الفصل: ${sourceTitle}).
-امسح هذه اللوحة بسرعة وبدقة: التقط كل حوار أو نص أو عبارة أو صوت إنجليزي ظاهر في اللوحة، وترجمه إلى عربية طبيعية وسلسة ومناسبة للمشهد وكأن المانهوا مترجمة من الأصل (تجنب الحرفية الركيكة)، وحدد موقع كل نص عبر "box_2d":[ymin,xmin,ymax,xmax] (0-1000):${contextLine}
-
+  const scanPrompt = `امسح هذه اللوحة (${sourceTitle}) واستخرج كل حوار أو عبارة أو صوت إنجليزي وترجمه إلى عربية طبيعية وسلسة كأن المانهوا مترجمة من الأساس، مع إحداثيات "box_2d":[ymin,xmin,ymax,xmax] (0-1000):${contextLine}
 أعد JSON فقط:
-[{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"ترجمة عربية سلسة وطبيعية"}]
+[{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"الترجمة"}]
 إذا لا يوجد نص أعد [].`;
-
-  const retryScanPrompt = `امسح اللوحة مجدداً واستخرج كل الكلمات والحوارات الإنجليزية الظاهرة وترجمها إلى عربية واضحة وسلسة:
-[{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"الترجمة"}]`;
 
   let bubbles: BubbleItem[] = [];
 
-  for (let pass = 0; pass < 2; pass++) {
-    try {
-      const geminiRaw = await callMultiAssistantSmart(pool, [
-        {
-          inlineData: {
-            mimeType: "image/jpeg",
-            data: scanBuffer.toString("base64"),
-          },
+  try {
+    const geminiRaw = await callMultiAssistantSmart(pool, [
+      {
+        inlineData: {
+          mimeType: "image/jpeg",
+          data: scanBuffer.toString("base64"),
         },
-        { text: pass === 0 ? primaryScanPrompt : retryScanPrompt },
-      ]);
+      },
+      { text: scanPrompt },
+    ]);
 
-      bubbles = parseBubblesFromScanJson(geminiRaw);
-      if (bubbles.length > 0) {
-        break;
-      }
-    } catch {
-      // try second pass if available
-    }
+    bubbles = parseBubblesFromScanJson(geminiRaw);
+  } catch {
+    bubbles = [];
   }
 
   return {
@@ -1037,7 +1042,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const CONCURRENCY = Math.min(Math.max(pool.length, 1), 4);
+    const CONCURRENCY = Math.min(Math.max(pool.length, 1), 3);
     const translatedPanels: TranslatedPanel[] = [];
     let lastContextSnippet = "";
 
