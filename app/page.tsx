@@ -1,4 +1,3 @@
- 
 "use client";
 
 import { useState } from "react";
@@ -12,29 +11,61 @@ import {
   Loader2,
 } from "lucide-react";
 
+function guessNextChapterUrl(currentUrl: string): string | null {
+  try {
+    const parsed = new URL(currentUrl);
+    const full = parsed.toString();
+
+    const patterns = [
+      /(chapter[-_]?|ch[-_]?|ep[-_]?|episode[-_]?|\/)(\d+)(?!.*\d)/i,
+    ];
+
+    for (const pattern of patterns) {
+      if (pattern.test(full)) {
+        return full.replace(pattern, (_, prefix: string, numStr: string) => {
+          const nextNum = parseInt(numStr, 10) + 1;
+          return `${prefix}${nextNum}`;
+        });
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export default function Home() {
   const [url, setUrl] = useState("");
+  const [nextUrl, setNextUrl] = useState<string | null>(null);
   const [chapter, setChapter] = useState("");
   const [translatedText, setTranslatedText] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  async function translateChapter() {
-    if (!url.trim()) {
+  async function translateChapter(targetUrl?: string) {
+    const finalUrl = (targetUrl ?? url).trim();
+
+    if (!finalUrl) {
       setError("أدخلي رابط الفصل أولاً");
       return;
     }
 
     try {
-      new URL(url);
+      new URL(finalUrl);
     } catch {
       setError("الرابط غير صحيح");
       return;
     }
 
+    if (targetUrl) {
+      setUrl(targetUrl);
+    }
+
     setLoading(true);
     setError("");
     setTranslatedText("");
+    setNextUrl(null);
 
     try {
       const response = await fetch("/api/translate", {
@@ -42,7 +73,7 @@ export default function Home() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url: finalUrl }),
       });
 
       const data = await response.json();
@@ -53,6 +84,11 @@ export default function Home() {
 
       setChapter(data.title || "الفصل المترجم");
       setTranslatedText(data.translatedText || "");
+      setNextUrl(
+        typeof data.nextChapterUrl === "string" && data.nextChapterUrl
+          ? data.nextChapterUrl
+          : guessNextChapterUrl(finalUrl)
+      );
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "حدث خطأ غير متوقع"
@@ -62,11 +98,19 @@ export default function Home() {
     }
   }
 
-  function nextChapter() {
-    setTranslatedText("");
-    setChapter("");
-    setError("ضعي رابط الفصل التالي للمتابعة");
+  async function nextChapter() {
+    const candidateNext = nextUrl || guessNextChapterUrl(url);
+
+    if (!candidateNext) {
+      setTranslatedText("");
+      setChapter("");
+      setError("ضعي رابط الفصل التالي للمتابعة");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
     window.scrollTo({ top: 0, behavior: "smooth" });
+    await translateChapter(candidateNext);
   }
 
   return (
@@ -131,14 +175,14 @@ export default function Home() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") translateChapter();
               }}
-              placeholder="https://example.com/chapter-1"
+              placeholder="https://mangadex.org/chapter/..."
               className="w-full bg-transparent text-sm text-white outline-none placeholder:text-gray-600"
               dir="ltr"
             />
           </div>
 
           <button
-            onClick={translateChapter}
+            onClick={() => translateChapter()}
             disabled={loading}
             className="mt-5 flex w-full items-center justify-center gap-3 rounded-2xl bg-purple-600 py-4 font-bold transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60"
           >
@@ -187,7 +231,8 @@ export default function Home() {
 
               <button
                 onClick={nextChapter}
-                className="flex items-center gap-2 rounded-xl bg-purple-600 px-5 py-3 text-sm font-bold hover:bg-purple-500"
+                disabled={loading}
+                className="flex items-center gap-2 rounded-xl bg-purple-600 px-5 py-3 text-sm font-bold hover:bg-purple-500 disabled:opacity-60"
               >
                 التالي
                 <ArrowLeft size={18} />
