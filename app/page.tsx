@@ -246,7 +246,7 @@ export default function Home() {
           })
         : [];
 
-      const receivedImages =
+      const receivedImages: string[] =
         receivedPanels.length > 0
           ? receivedPanels.map((p) => p.image).filter(Boolean)
           : Array.isArray(data.images)
@@ -266,7 +266,7 @@ export default function Home() {
       setPanels(
         receivedPanels.length > 0
           ? receivedPanels
-          : receivedImages.map((img, i) => ({
+          : receivedImages.map((img: string, i: number) => ({
               panelNumber: i + 1,
               image: img,
               captions: [],
@@ -537,7 +537,7 @@ export default function Home() {
             <div className="mb-8 flex flex-col items-center gap-5">
               {(panels.length > 0
                 ? panels
-                : images.map((img, i) => ({
+                : images.map((img: string, i: number) => ({
                     panelNumber: i + 1,
                     image: img,
                     captions: [],
