@@ -6,8 +6,8 @@ export const maxDuration = 60;
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const MODEL_NAME = "gemini-3.5-flash-lite";
-const MAX_CHAPTER_PANELS = 15;
-const BATCH_SIZE = 2;
+const MAX_CHAPTER_PANELS = 22;
+const BATCH_SIZE = 3;
 
 interface BubbleItem {
   xPct: number;
@@ -60,8 +60,8 @@ function parseBubbles(raw: string): BubbleItem[] {
             if (obj.position === "top") defaultY = 20;
             else if (obj.position === "bottom") defaultY = 80;
 
-            const xPct = clampNumber(obj.xPct ?? obj.x, 15, 85, 50);
-            const yPct = clampNumber(obj.yPct ?? obj.y, 12, 88, defaultY);
+            const xPct = clampNumber(obj.xPct ?? obj.x, 18, 82, 50);
+            const yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, defaultY);
             const rawArabic =
               typeof obj.arabic === "string"
                 ? obj.arabic
@@ -87,7 +87,7 @@ function parseBubbles(raw: string): BubbleItem[] {
       }
     }
   } catch {
-    // في حال كان JSON مقطوعاً، ننظف النص يدوياً بدون إظهار أكواد أو أرقام إحداثيات
+    // fallback if JSON is truncated
   }
 
   const fallbackCleaned = sanitizeArabicText(cleaned);
@@ -102,15 +102,15 @@ function parseBubbles(raw: string): BubbleItem[] {
   return [
     {
       xPct: 50,
-      yPct: 80,
-      arabic: fallbackCleaned.slice(0, 240),
+      yPct: 75,
+      arabic: fallbackCleaned.slice(0, 220),
     },
   ];
 }
 
 async function callGeminiWithRetry(
   parts: Array<Record<string, unknown>>,
-  retries = 2
+  retries = 1
 ): Promise<string> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${GEMINI_API_KEY}`;
 
@@ -125,7 +125,7 @@ async function callGeminiWithRetry(
 
     if (response.status === 429 || response.status >= 500) {
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 2500 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
         continue;
       }
     }
@@ -421,7 +421,7 @@ async function tryFetchImageBuffer(
 
 async function prepareCleanPanelImage(
   rawBuffer: Buffer
-): Promise<string | null> {
+): Promise<{ displayImage: string; geminiBuffer: Buffer } | null> {
   let meta;
   try {
     meta = await sharp(rawBuffer).metadata();
@@ -433,13 +433,26 @@ async function prepareCleanPanelImage(
     return null;
   }
 
-  let pipeline = sharp(rawBuffer);
-  if (meta.width > 960) {
-    pipeline = pipeline.resize({ width: 960, withoutEnlargement: true });
-  }
+  const displayBuffer = await sharp(rawBuffer)
+    .resize({
+      width: meta.width > 960 ? 960 : meta.width,
+      withoutEnlargement: true,
+    })
+    .jpeg({ quality: 84 })
+    .toBuffer();
 
-  const out = await pipeline.jpeg({ quality: 84 }).toBuffer();
-  return `data:image/jpeg;base64,${out.toString("base64")}`;
+  const geminiBuffer = await sharp(rawBuffer)
+    .resize({
+      width: meta.width > 720 ? 720 : meta.width,
+      withoutEnlargement: true,
+    })
+    .jpeg({ quality: 75 })
+    .toBuffer();
+
+  return {
+    displayImage: `data:image/jpeg;base64,${displayBuffer.toString("base64")}`,
+    geminiBuffer,
+  };
 }
 
 async function processSinglePanel(
@@ -451,14 +464,13 @@ async function processSinglePanel(
   const fetched = await tryFetchImageBuffer(imgUrl, targetUrl);
   if (!fetched) return null;
 
-  const { buffer: rawBuffer, mimeType } = fetched;
-  const cleanImage = await prepareCleanPanelImage(rawBuffer);
-  if (!cleanImage) return null;
+  const prepared = await prepareCleanPanelImage(fetched.buffer);
+  if (!prepared) return null;
 
   if (!shouldTranslate) {
     return {
       panelNumber,
-      image: cleanImage,
+      image: prepared.displayImage,
       captions: [],
       bubbles: [],
     };
@@ -467,15 +479,16 @@ async function processSinglePanel(
   const geminiRaw = await callGeminiWithRetry([
     {
       inlineData: {
-        mimeType,
-        data: rawBuffer.toString("base64"),
+        mimeType: "image/jpeg",
+        data: prepared.geminiBuffer.toString("base64"),
       },
     },
     {
-      text: `أنت مترجم مانهوا محترف. افحص هذه اللوحة بدقة واستخرج كل حوار أو كلام أو نص إنجليزي ظاهر (داخل فقاعات الكلام أو مربعات السرد أو النصوص الواضحة) وترجمه إلى العربية الفصحى السلسة والطبيعية المناسبة لأجواء المانهوا، مع تحديد موقعه التقريبي كنسبة مئوية (من 0 إلى 100) من عرض الصورة (xPct) وارتفاعها (yPct).
-أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
-[{"xPct":50,"yPct":25,"arabic":"الترجمة العربية"}]
-إذا لم يكن هناك أي نص إنجليزي أو حوار في اللوحة، أرجع [].`,
+      text: `أنت مترجم مانهوا محترف وسريع. استخرج كل فقاعة كلام أو نص إنجليزي ظاهر في اللوحة وترجم كل فقاعة على حدة إلى العربية الطبيعية السلسة (بدون دمج فقاعتين في عنصر واحد).
+حدد لكل فقاعة موقعها التقريبي كنسبة مئوية من 0 إلى 100 من عرض اللوحة (xPct) وارتفاعها (yPct).
+أرجع JSON فقط بدون أي شرح أو تنسيق:
+[{"xPct":50,"yPct":25,"arabic":"ترجمة الفقاعة"}]
+إذا لم يكن هناك أي نص إنجليزي ظاهر، أرجع [].`,
     },
   ]);
 
@@ -483,7 +496,7 @@ async function processSinglePanel(
 
   return {
     panelNumber,
-    image: cleanImage,
+    image: prepared.displayImage,
     captions: bubbles.map((b) => b.arabic),
     bubbles,
   };
@@ -562,7 +575,7 @@ export async function POST(req: NextRequest) {
       }
 
       if (shouldTranslate && i + BATCH_SIZE < candidateUrls.length) {
-        await new Promise((r) => setTimeout(r, 900));
+        await new Promise((r) => setTimeout(r, 450));
       }
     }
 
