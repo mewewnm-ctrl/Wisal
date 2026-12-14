@@ -12,6 +12,12 @@ interface PanelCaption {
   arabic: string;
 }
 
+interface PanelResult {
+  panelNumber: number;
+  image: string;
+  captions: string[];
+}
+
 function escapeXml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -64,14 +70,19 @@ function parseCaptions(raw: string): PanelCaption[] {
           return { position: pos, boxBg: bg, arabic };
         })
         .filter(
-          (x) => x.arabic.length > 0 && !/^لا توجد نصوص/i.test(x.arabic)
+          (x) =>
+            x.arabic.length > 0 &&
+            !/^(لا توجد نصوص|no text|none)$/i.test(x.arabic)
         );
     }
   } catch {
     // fallback إذا لم يرجع JSON سليم
   }
 
-  if (!cleaned || /^لا توجد نصوص/i.test(cleaned) || cleaned === "[]") {
+  if (
+    !cleaned ||
+    /^(لا توجد نصوص|\[\]|no text|none)$/i.test(cleaned)
+  ) {
     return [];
   }
 
@@ -94,47 +105,47 @@ async function renderOverlaysOnPanel(
   const height = meta.height || 1000;
 
   if (captions.length === 0) {
-    const out = await image.jpeg({ quality: 80 }).toBuffer();
+    const out = await image.jpeg({ quality: 82 }).toBuffer();
     return `data:image/jpeg;base64,${out.toString("base64")}`;
   }
 
-  const fontSize = Math.max(16, Math.min(24, Math.round(width / 30)));
-  const lineHeight = Math.round(fontSize * 1.4);
-  const maxChars = Math.max(22, Math.floor((width * 0.72) / (fontSize * 0.6)));
-  const boxWidth = Math.round(width * 0.78);
+  const fontSize = Math.max(16, Math.min(26, Math.round(width / 30)));
+  const lineHeight = Math.round(fontSize * 1.42);
+  const maxChars = Math.max(22, Math.floor((width * 0.74) / (fontSize * 0.6)));
+  const boxWidth = Math.round(width * 0.82);
   const boxX = Math.round((width - boxWidth) / 2);
 
   const svgBlocks = captions
     .map((cap, idx) => {
       const lines = wrapArabic(cap.arabic, maxChars);
       const boxHeight = Math.max(
-        lineHeight + 16,
-        lines.length * lineHeight + 16
+        lineHeight + 18,
+        lines.length * lineHeight + 18
       );
 
       let baseY = Math.round(height * 0.45 - boxHeight / 2);
       if (cap.position === "top") {
         baseY = Math.round(height * 0.12);
       } else if (cap.position === "bottom") {
-        baseY = Math.round(height * 0.76);
+        baseY = Math.round(height * 0.75);
       }
 
       const boxY = Math.max(
         10,
-        Math.min(height - boxHeight - 10, baseY + idx * 10)
+        Math.min(height - boxHeight - 10, baseY + idx * 12)
       );
 
       const fillRect =
         cap.boxBg === "dark"
-          ? "rgba(12, 11, 16, 0.72)"
-          : "rgba(255, 255, 255, 0.78)";
+          ? "rgba(12, 11, 16, 0.78)"
+          : "rgba(255, 255, 255, 0.85)";
       const borderStroke =
         cap.boxBg === "dark"
-          ? "rgba(192, 132, 252, 0.35)"
-          : "rgba(17, 24, 39, 0.18)";
+          ? "rgba(192, 132, 252, 0.45)"
+          : "rgba(17, 24, 39, 0.22)";
       const textColor = cap.boxBg === "dark" ? "#ffffff" : "#111827";
 
-      const textX = boxX + boxWidth - 14;
+      const textX = boxX + boxWidth - 16;
       const firstLineY = boxY + 14 + fontSize * 0.85;
 
       const tspans = lines
@@ -152,11 +163,11 @@ async function renderOverlaysOnPanel(
           y="${boxY}"
           width="${boxWidth}"
           height="${boxHeight}"
-          rx="12"
-          ry="12"
+          rx="14"
+          ry="14"
           fill="${fillRect}"
           stroke="${borderStroke}"
-          stroke-width="1"
+          stroke-width="1.2"
         />
         <text
           direction="rtl"
@@ -164,7 +175,7 @@ async function renderOverlaysOnPanel(
           text-anchor="end"
           fill="${textColor}"
           font-size="${fontSize}"
-          font-weight="600"
+          font-weight="700"
           font-family="Noto Sans Arabic, DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
         >
           ${tspans}
@@ -181,7 +192,7 @@ async function renderOverlaysOnPanel(
 
   const composited = await image
     .composite([{ input: svgOverlay, top: 0, left: 0 }])
-    .jpeg({ quality: 80 })
+    .jpeg({ quality: 82 })
     .toBuffer();
 
   return `data:image/jpeg;base64,${composited.toString("base64")}`;
@@ -303,7 +314,11 @@ async function tryFetchImageBuffer(
   imgUrl: string,
   targetUrl: string
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
-  const referers = [targetUrl, "https://m.webtoons.com/", "https://www.webtoons.com/"];
+  const referers = [
+    targetUrl,
+    "https://m.webtoons.com/",
+    "https://www.webtoons.com/",
+  ];
 
   for (const ref of referers) {
     try {
@@ -345,116 +360,171 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const targetUrl = typeof body?.url === "string" ? body.url.trim() : "";
+    const uploadedDataUrls: string[] = Array.isArray(body?.dataImages)
+      ? body.dataImages
+          .filter(
+            (x: unknown): x is string =>
+              typeof x === "string" && x.startsWith("data:image/")
+          )
+          .slice(0, MAX_IMAGES)
+      : [];
 
-    if (!targetUrl) {
-      return NextResponse.json(
-        { error: "يرجى إدخال رابط الفصل" },
-        { status: 400 }
-      );
-    }
-
-    const pageRes = await fetch(targetUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-        Referer: "https://m.webtoons.com/",
-      },
-    });
-
-    if (!pageRes.ok) {
-      return NextResponse.json(
-        { error: `تعذر الوصول لصفحة الفصل (${pageRes.status})` },
-        { status: 502 }
-      );
-    }
-
-    const html = await pageRes.text();
-    const $ = cheerio.load(html);
-    const pageTitle =
-      $("meta[property='og:title']").attr("content")?.trim() ||
-      $("title").text().trim() ||
-      "الفصل المترجم";
-
-    const allImageUrls = extractImageUrls(html, targetUrl);
-    if (allImageUrls.length === 0) {
-      return NextResponse.json(
-        {
-          error:
-            "لم يتم العثور على صور اللوحات في صفحة الفصل.",
-        },
-        { status: 404 }
-      );
-    }
-
-    const renderedImages: string[] = [];
+    const panels: PanelResult[] = [];
     const summaryParts: string[] = [];
+    let pageTitle = "الفصل المترجم";
 
-    for (
-      let i = 0;
-      i < allImageUrls.length && renderedImages.length < MAX_IMAGES;
-      i++
-    ) {
-      const fetched = await tryFetchImageBuffer(allImageUrls[i], targetUrl);
-      if (!fetched) continue;
+    if (uploadedDataUrls.length > 0) {
+      pageTitle = "لوحات مرفوعة للترجمة";
+      for (let i = 0; i < uploadedDataUrls.length; i++) {
+        const match = uploadedDataUrls[i].match(
+          /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/
+        );
+        if (!match) continue;
+        const mimeType = match[1];
+        const rawBuffer = Buffer.from(match[2], "base64");
 
-      const { buffer: rawBuffer, mimeType } = fetched;
-
-      let meta;
-      try {
-        meta = await sharp(rawBuffer).metadata();
-      } catch {
-        continue;
-      }
-
-      if (!meta.width || !meta.height || meta.width < 150 || meta.height < 150) {
-        continue;
-      }
-
-      const geminiRaw = await callGeminiWithRetry([
-        {
-          inlineData: {
-            mimeType,
-            data: rawBuffer.toString("base64"),
+        const geminiRaw = await callGeminiWithRetry([
+          {
+            inlineData: {
+              mimeType,
+              data: rawBuffer.toString("base64"),
+            },
           },
-        },
-        {
-          text: `افحص هذه اللوحة من المانهوا بدقة واستخرج أي كلام أو حوار أو نص إنجليزي وترجمه إلى العربية الطبيعية.
+          {
+            text: `افحص هذه اللوحة من المانهوا بدقة واستخرج أي كلام أو حوار أو نص إنجليزي وترجمه إلى العربية الطبيعية.
 أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
 [{"position":"top" | "middle" | "bottom","boxBg":"light" | "dark","arabic":"الترجمة العربية"}]
 إذا لم يكن هناك أي نص إنجليزي أو حوار على الإطلاق في اللوحة، أرجع [].`,
-        },
-      ]);
+          },
+        ]);
 
-      const captions = parseCaptions(geminiRaw);
-      const panelNumber = renderedImages.length + 1;
+        const captions = parseCaptions(geminiRaw);
+        const panelNumber = panels.length + 1;
+        const renderedDataUrl = await renderOverlaysOnPanel(rawBuffer, captions);
 
-      if (captions.length > 0) {
+        panels.push({
+          panelNumber,
+          image: renderedDataUrl,
+          captions: captions.map((c) => c.arabic),
+        });
+
         summaryParts.push(
-          `اللوحة ${panelNumber}:\n${captions.map((c) => c.arabic).join("\n")}`
+          captions.length > 0
+            ? `اللوحة ${panelNumber}:\n${captions.map((c) => c.arabic).join("\n")}`
+            : `اللوحة ${panelNumber}:\nلا توجد نصوص ظاهرة`
         );
-      } else {
-        summaryParts.push(`اللوحة ${panelNumber}:\nلا توجد نصوص ظاهرة`);
+      }
+    } else {
+      if (!targetUrl) {
+        return NextResponse.json(
+          { error: "يرجى إدخال رابط الفصل أو اختيار صور للترجمة" },
+          { status: 400 }
+        );
       }
 
-      const renderedDataUrl = await renderOverlaysOnPanel(rawBuffer, captions);
-      renderedImages.push(renderedDataUrl);
-    }
-
-    if (renderedImages.length === 0) {
-      return NextResponse.json(
-        {
-          error:
-            "المصدر يحجب تحميل صور اللوحات مباشرة من الخادم؛ جرّبي رابط فصل من مصدر آخر أو افتحي الفصل واختبري رابطاً مباشراً للصور.",
+      const pageRes = await fetch(targetUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+          Referer: "https://m.webtoons.com/",
         },
-        { status: 502 }
-      );
+      });
+
+      if (!pageRes.ok) {
+        return NextResponse.json(
+          { error: `تعذر الوصول لصفحة الفصل (${pageRes.status})` },
+          { status: 502 }
+        );
+      }
+
+      const html = await pageRes.text();
+      const $ = cheerio.load(html);
+      pageTitle =
+        $("meta[property='og:title']").attr("content")?.trim() ||
+        $("title").text().trim() ||
+        "الفصل المترجم";
+
+      const allImageUrls = extractImageUrls(html, targetUrl);
+      if (allImageUrls.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              "لم يتم العثور على صور اللوحات في صفحة الفصل؛ يمكنكِ رفع صور اللوحات مباشرة لترجمتها.",
+          },
+          { status: 404 }
+        );
+      }
+
+      for (
+        let i = 0;
+        i < allImageUrls.length && panels.length < MAX_IMAGES;
+        i++
+      ) {
+        const fetched = await tryFetchImageBuffer(allImageUrls[i], targetUrl);
+        if (!fetched) continue;
+
+        const { buffer: rawBuffer, mimeType } = fetched;
+
+        let meta;
+        try {
+          meta = await sharp(rawBuffer).metadata();
+        } catch {
+          continue;
+        }
+
+        if (!meta.width || !meta.height || meta.width < 150 || meta.height < 150) {
+          continue;
+        }
+
+        const geminiRaw = await callGeminiWithRetry([
+          {
+            inlineData: {
+              mimeType,
+              data: rawBuffer.toString("base64"),
+            },
+          },
+          {
+            text: `افحص هذه اللوحة من المانهوا بدقة واستخرج أي كلام أو حوار أو نص إنجليزي وترجمه إلى العربية الطبيعية.
+أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
+[{"position":"top" | "middle" | "bottom","boxBg":"light" | "dark","arabic":"الترجمة العربية"}]
+إذا لم يكن هناك أي نص إنجليزي أو حوار على الإطلاق في اللوحة، أرجع [].`,
+          },
+        ]);
+
+        const captions = parseCaptions(geminiRaw);
+        const panelNumber = panels.length + 1;
+        const renderedDataUrl = await renderOverlaysOnPanel(rawBuffer, captions);
+
+        panels.push({
+          panelNumber,
+          image: renderedDataUrl,
+          captions: captions.map((c) => c.arabic),
+        });
+
+        summaryParts.push(
+          captions.length > 0
+            ? `اللوحة ${panelNumber}:\n${captions.map((c) => c.arabic).join("\n")}`
+            : `اللوحة ${panelNumber}:\nلا توجد نصوص ظاهرة`
+        );
+      }
+
+      if (panels.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              "هذا المصدر (مثل Webtoon) يحجب سحب صور اللوحات تلقائيًا من الخادم؛ جرّبي رابطًا من مصدر غير محجوب أو اختاري صور اللوحات من جهازكِ مباشرة لترجمتها.",
+          },
+          { status: 502 }
+        );
+      }
     }
 
     return NextResponse.json(
       {
         title: pageTitle,
         translation: summaryParts.join("\n\n"),
-        images: renderedImages,
+        images: panels.map((p) => p.image),
+        panels,
       },
       { status: 200 }
     );
