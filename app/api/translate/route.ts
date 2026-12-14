@@ -5,6 +5,12 @@ import { isIP } from "node:net";
 
 export const runtime = "nodejs";
 
+const BROWSER_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+  "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+};
+
 function privateIP(ip: string) {
   if (isIP(ip) === 4) {
     const [a, b] = ip.split(".").map(Number);
@@ -64,10 +70,8 @@ async function getPage(url: URL): Promise<string> {
       redirect: "manual",
       signal: AbortSignal.timeout(15000),
       headers: {
-        "User-Agent":
-          "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        ...BROWSER_HEADERS,
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
       },
     });
 
@@ -78,7 +82,7 @@ async function getPage(url: URL): Promise<string> {
       continue;
     }
 
-    if (!response.ok) throw new Error("الموقع لم يسمح بفتح الفصل.");
+    if (!response.ok) throw new Error(`الموقع لم يسمح بفتح الفصل (${response.status}).`);
 
     const type = response.headers.get("content-type") || "";
     if (!type.includes("text/html")) {
@@ -118,7 +122,10 @@ async function findNextMangaDexChapterUrl(
 
     const res = await fetch(feedUrl, {
       signal: AbortSignal.timeout(12000),
-      headers: { "User-Agent": "WisalReader/1.0" },
+      headers: {
+        ...BROWSER_HEADERS,
+        Accept: "application/json",
+      },
     });
 
     if (!res.ok) return null;
@@ -157,7 +164,10 @@ async function getMangaDexChapterData(chapterId: string): Promise<{
       `https://api.mangadex.org/chapter/${chapterId}?includes[]=manga`,
       {
         signal: AbortSignal.timeout(12000),
-        headers: { "User-Agent": "WisalReader/1.0" },
+        headers: {
+          ...BROWSER_HEADERS,
+          Accept: "application/json",
+        },
       }
     );
 
@@ -179,11 +189,14 @@ async function getMangaDexChapterData(chapterId: string): Promise<{
 
   const atHomeRes = await fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
     signal: AbortSignal.timeout(15000),
-    headers: { "User-Agent": "WisalReader/1.0" },
+    headers: {
+      ...BROWSER_HEADERS,
+      Accept: "application/json",
+    },
   });
 
   if (!atHomeRes.ok) {
-    throw new Error("تعذر جلب صور الفصل من MangaDex.");
+    throw new Error(`تعذر جلب صور الفصل من MangaDex (${atHomeRes.status}).`);
   }
 
   const atHome = await atHomeRes.json();
@@ -264,8 +277,7 @@ async function fetchImageParts(imageUrls: string[], referer: string) {
       const res = await fetch(parsed, {
         signal: AbortSignal.timeout(12000),
         headers: {
-          "User-Agent":
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+          ...BROWSER_HEADERS,
           Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
           Referer: referer,
         },
