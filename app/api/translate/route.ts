@@ -130,7 +130,6 @@ function isGarbledOrTechnicalText(text: string): boolean {
   if (/\b(box_?2d|xPct|yPct|boxBg|label|arabic|position|text)\b/i.test(trimmed)) {
     return true;
   }
-  // استبعاد السلاسل التي تحتوي فواصل وأرقام متتالية مثل ,,,718,283,276,:label,946,1000,50
   const commaCount = (trimmed.match(/,/g) || []).length;
   const digitCount = (trimmed.match(/\d/g) || []).length;
   if (commaCount >= 3 && digitCount >= 4) {
@@ -139,7 +138,6 @@ function isGarbledOrTechnicalText(text: string): boolean {
   if (/^[\s,.:;[\]{}()\-+*/\\0-9]+$/.test(trimmed)) {
     return true;
   }
-  // إذا كان النص الإنجليزي طويلاً ولم يترجم إلى العربية
   const hasArabic = /[\u0600-\u06FF]/.test(trimmed);
   if (!hasArabic && trimmed.length > 24) {
     return true;
@@ -659,11 +657,11 @@ async function translatePreparedPanelAccurate(
   geminiBuffer: Buffer,
   panelNumber: number
 ): Promise<TranslatedPanel> {
-  const promptText = `أنت مترجم مانهوا محترف وخبير في صياغة الحوارات العربية الطبيعية.
+  const promptText = `أنت مترجم مانهوا محترف وذكي جداً وخبير في صياغة الحوارات العربية الطبيعية.
 افحص هذه اللوحة كاملة من أول سطر في الأعلى إلى آخر سطر في الأسفل:
-1. حدد كل فقاعة كلام أو مربع نص أو عبارة إنجليزية ظاهرة فعلياً داخل الصورة ولا تتجاهل أي فقاعة في الأعلى أو الوسط أو الأسفل.
+1. استخرج كل فقاعة كلام أو مربع نص أو عبارة إنجليزية ظاهرة فعلياً داخل الصورة بالترتيب الطبيعي من الأعلى إلى الأسفل، ولا تتجاهل أي فقاعة في الأعلى أو الوسط أو الأسفل.
 2. أعطِ لكل فقاعة مستقلة "box_2d": [ymin, xmin, ymax, xmax] على مقياس من 0 إلى 1000 يحيط بالفقاعة نفسها.
-3. اكتب "arabic" بترجمة عربية طبيعية وسلسة ومناسبة لأجواء المانهوا (تجنب الترجمة الحرفية الركيكة، ولا تكتب أي أرقام أو رموز أو كلمات إنجليزية خام).
+3. اكتب "arabic" بترجمة عربية طبيعية وسلسة ومفهومة ومناسبة لأجواء المانهوا (راعي سياق الحوار ولا تترجم حرفياً بشكل ركيك، ولا تكتب أي أرقام أو رموز أو كلمات إنجليزية خام).
 
 أعد JSON فقط بدون أي شرح أو markdown:
 [{"box_2d":[120,250,240,750],"arabic":"الترجمة العربية السلسة"}]
