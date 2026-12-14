@@ -38,6 +38,7 @@ interface TranslatedPanel {
   image: string;
   captions: string[];
   bubbles: BubbleItem[];
+  translating?: boolean;
 }
 
 function SakuraPetals() {
@@ -209,6 +210,7 @@ function normalizePanel(
     image: img,
     captions,
     bubbles,
+    translating: false,
   };
 }
 
@@ -330,6 +332,7 @@ export default function Home() {
               image: imgUrl,
               captions: [],
               bubbles: [],
+              translating: false,
             }));
 
       const rawSummary =
@@ -466,7 +469,7 @@ export default function Home() {
             {loadingChapter ? (
               <>
                 <Loader2 className="animate-spin" size={20} />
-                جارٍ تجهيز الفصل قطعة واحدة مع الترجمة...
+                جارٍ مسح الفصل وترجمته...
               </>
             ) : (
               <>
@@ -541,8 +544,7 @@ export default function Home() {
               </div>
             </div>
 
-            {/* التشابتر كامل قطعة متصلة واحدة مع الترجمة */}
-            <div className="mb-8 mx-auto w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13] shadow-xl">
+            <div className="mx-auto mb-8 w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13] shadow-xl">
               <div className="flex flex-col items-center gap-0">
                 {panels.map((panel: TranslatedPanel) => (
                   <div
@@ -555,6 +557,13 @@ export default function Home() {
                       referrerPolicy="no-referrer"
                       className="-mb-px block w-full object-contain"
                     />
+
+                    {panel.translating && (
+                      <div className="pointer-events-none absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#121018]/90 px-3 py-1 text-[11px] font-medium text-gray-200 shadow-md backdrop-blur-xs">
+                        <Loader2 size={12} className="animate-spin text-purple-300" />
+                        Translating
+                      </div>
+                    )}
 
                     {panel.bubbles.length > 0 && (
                       <div
@@ -570,7 +579,7 @@ export default function Home() {
                                 top: `${bubble.yPct}%`,
                                 transform: "translate(-50%, -50%)",
                               }}
-                              className="absolute max-w-[82%] rounded-xl border border-purple-400/50 bg-[#0c0b10]/92 px-3 py-1.5 text-center text-xs font-bold leading-relaxed text-white shadow-lg backdrop-blur-xs sm:text-sm"
+                              className="absolute max-w-[82%] rounded-2xl bg-white/95 px-3.5 py-2 text-center text-xs font-extrabold leading-relaxed text-[#14121c] shadow-[0_4px_16px_rgba(0,0,0,0.28)] sm:text-sm"
                             >
                               {bubble.arabic}
                             </div>
