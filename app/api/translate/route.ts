@@ -320,7 +320,6 @@ function extractImageUrls($: cheerio.CheerioAPI, html: string, baseUrl: URL): st
     );
   });
 
-  // استخراج روابط الصور المضمنة داخل سكربتات أو بيانات JSON في الصفحة
   const jsonImageMatches = html.match(
     /https?:\/\/[^"'\\\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>]*)?/gi
   );
