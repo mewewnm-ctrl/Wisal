@@ -12,6 +12,8 @@ import {
   RotateCcw,
   Eye,
   EyeOff,
+  ExternalLink,
+  ScanText,
 } from "lucide-react";
 
 interface Petal {
@@ -145,6 +147,14 @@ function guessNextChapterUrl(currentUrl: string): string | null {
   }
 }
 
+function extractDomainSafe(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
+}
+
 function cleanDisplayText(raw: string): string {
   return raw
     .replace(/```json|```/gi, "")
@@ -215,6 +225,7 @@ function buildSummaryFromPanels(list: TranslatedPanel[]): string {
 export default function Home() {
   const [url, setUrl] = useState("");
   const [activeUrl, setActiveUrl] = useState("");
+  const [sourceDomain, setSourceDomain] = useState("");
   const [nextUrl, setNextUrl] = useState<string | null>(null);
   const [chapter, setChapter] = useState("");
   const [translatedText, setTranslatedText] = useState("");
@@ -234,7 +245,10 @@ export default function Home() {
     };
   }, []);
 
-  async function loadAndTranslateChapter(targetUrl?: string) {
+  async function loadAndTranslateChapter(
+    targetUrl?: string,
+    forceRefresh = false
+  ) {
     const finalUrl = (targetUrl ?? url).trim();
 
     if (!finalUrl) {
@@ -278,6 +292,7 @@ export default function Home() {
           url: finalUrl,
           mode: "broadcast",
           stream: false,
+          forceRefresh,
         }),
       });
 
@@ -329,7 +344,18 @@ export default function Home() {
         .replace(/\*\*/g, "")
         .trim();
 
-      setActiveUrl(finalUrl);
+      const resolvedSourceUrl =
+        typeof data.sourceUrl === "string" && data.sourceUrl
+          ? data.sourceUrl
+          : finalUrl;
+
+      const resolvedDomain =
+        typeof data.sourceDomain === "string" && data.sourceDomain
+          ? data.sourceDomain
+          : extractDomainSafe(resolvedSourceUrl);
+
+      setActiveUrl(resolvedSourceUrl);
+      setSourceDomain(resolvedDomain);
       setChapter(data.title || "الفصل");
       setImages(receivedImages);
       setPanels(finalPanels);
@@ -337,7 +363,7 @@ export default function Home() {
       setNextUrl(
         typeof data.nextChapterUrl === "string" && data.nextChapterUrl
           ? data.nextChapterUrl
-          : guessNextChapterUrl(finalUrl)
+          : guessNextChapterUrl(resolvedSourceUrl)
       );
       setChapterReady(true);
     } catch (err) {
@@ -360,6 +386,7 @@ export default function Home() {
       setImages([]);
       setPanels([]);
       setChapter("");
+      setSourceDomain("");
       setChapterReady(false);
       setError("ضعي رابط الفصل التالي للمتابعة");
       window.scrollTo({ top: 0, behavior: "auto" });
@@ -367,7 +394,7 @@ export default function Home() {
     }
 
     window.scrollTo({ top: 0, behavior: "auto" });
-    await loadAndTranslateChapter(candidateNext);
+    await loadAndTranslateChapter(candidateNext, false);
   }
 
   return (
@@ -386,8 +413,9 @@ export default function Home() {
             </div>
           </div>
 
-          <span className="rounded-full border border-purple-500/30 px-4 py-2 text-xs text-purple-300">
-            ترجمة ذكية جاهزة
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/30 bg-purple-500/10 px-4 py-2 text-xs text-purple-300">
+            <ScanText size={14} />
+            مسح وترجمة ذكية
           </span>
         </div>
       </header>
@@ -405,14 +433,14 @@ export default function Home() {
           </h2>
 
           <p className="mx-auto max-w-xl leading-8 text-gray-400">
-            أدخلي رابط فصل المانهوا وسيقوم وِصال بتجهيز الفصل وترجمته بالكامل
-            ليظهر أمامكِ جاهزاً ومرتباً دفعة واحدة.
+            ضعي رابط فصل المانهوا من موقعك المفضل لتتابعي الفصل وكأنكِ من
+            مصدره مع مسح وترجمة عربية سلسة وجاهزة دفعة واحدة.
           </p>
         </div>
 
         <div className="rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 shadow-2xl md:p-8">
           <label className="mb-3 block text-sm font-semibold text-gray-200">
-            رابط الفصل
+            رابط الفصل من موقع المانهوا
           </label>
 
           <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-[#0e0d13] px-4 py-4 focus-within:border-purple-500">
@@ -438,12 +466,12 @@ export default function Home() {
             {loadingChapter ? (
               <>
                 <Loader2 className="animate-spin" size={20} />
-                جارٍ تجهيز الفصل وترجمته...
+                جارٍ مسح الفصل وترجمته...
               </>
             ) : (
               <>
                 <BookOpen size={20} />
-                عرض الفصل المترجم
+                فتح الفصل المترجم
               </>
             )}
           </button>
@@ -458,19 +486,38 @@ export default function Home() {
         {chapterReady && panels.length > 0 && (
           <section className="mt-8 rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 md:p-8">
             <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5">
-              <div className="flex items-center gap-3">
-                <BookOpen className="text-purple-400" size={24} />
-                <h3 className="text-xl font-bold">{chapter}</h3>
+              <div>
+                <div className="flex items-center gap-3">
+                  <BookOpen className="text-purple-400" size={24} />
+                  <h3 className="text-xl font-bold">{chapter}</h3>
+                </div>
+
+                {activeUrl && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-400">
+                    <span>المصدر: {sourceDomain || "موقع المانهوا"}</span>
+                    <a
+                      href={activeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0e0d13] px-2.5 py-1 text-purple-300 transition hover:border-purple-500/40"
+                    >
+                      فتح المصدر الأصلي
+                      <ExternalLink size={12} />
+                    </a>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
-                  onClick={() => loadAndTranslateChapter(activeUrl || url)}
+                  onClick={() =>
+                    loadAndTranslateChapter(activeUrl || url, true)
+                  }
                   disabled={loadingChapter}
                   className="flex items-center gap-2 rounded-xl bg-purple-600 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   <RotateCcw size={16} />
-                  إعادة ترجمة الفصل
+                  إعادة مسح وترجمة
                 </button>
 
                 {translatedText && (
@@ -545,6 +592,7 @@ export default function Home() {
                   setImages([]);
                   setPanels([]);
                   setChapter("");
+                  setSourceDomain("");
                   setChapterReady(false);
                   setShowSummaryList(false);
                 }}
