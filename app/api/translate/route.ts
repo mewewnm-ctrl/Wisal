@@ -8,21 +8,29 @@ export const runtime = "nodejs";
 function privateIP(ip: string) {
   if (isIP(ip) === 4) {
     const [a, b] = ip.split(".").map(Number);
-    return a === 0 || a === 10 || a === 127 || a >= 224 ||
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
       (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127);
+      (a === 100 && b >= 64 && b <= 127)
+    );
   }
 
   const value = ip.toLowerCase();
-  return value === "::" || value === "::1" ||
+  return (
+    value === "::" ||
+    value === "::1" ||
     value.startsWith("fe80:") ||
     value.startsWith("fc") ||
     value.startsWith("fd") ||
     value.startsWith("::ffff:127.") ||
     value.startsWith("::ffff:10.") ||
-    value.startsWith("::ffff:192.168.");
+    value.startsWith("::ffff:192.168.")
+  );
 }
 
 async function checkHost(host: string) {
@@ -56,8 +64,10 @@ async function getPage(url: URL): Promise<string> {
       redirect: "manual",
       signal: AbortSignal.timeout(15000),
       headers: {
-        "User-Agent": "WisalReader/1.0",
-        "Accept": "text/html",
+        "User-Agent":
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
       },
     });
 
@@ -84,6 +94,91 @@ async function getPage(url: URL): Promise<string> {
   throw new Error("عدد التحويلات أكبر من المسموح.");
 }
 
+function extractImageUrls($: cheerio.CheerioAPI, baseUrl: URL): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+
+  $("img").each((_, el) => {
+    const rawSrc =
+      $(el).attr("data-src") ||
+      $(el).attr("data-lazy-src") ||
+      $(el).attr("src") ||
+      "";
+
+    const trimmed = rawSrc.trim();
+    if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("blob:")) return;
+
+    try {
+      const resolved = new URL(trimmed, baseUrl);
+      if (!["http:", "https:"].includes(resolved.protocol)) return;
+
+      const lower = resolved.href.toLowerCase();
+      if (
+        lower.includes("avatar") ||
+        lower.includes("logo") ||
+        lower.includes("icon") ||
+        lower.includes("banner") ||
+        lower.includes("ads") ||
+        lower.endsWith(".svg") ||
+        lower.endsWith(".gif")
+      ) {
+        return;
+      }
+
+      if (!seen.has(resolved.href)) {
+        seen.add(resolved.href);
+        candidates.push(resolved.href);
+      }
+    } catch {
+      // تجاهل الروابط غير الصالحة
+    }
+  });
+
+  return candidates.slice(0, 12);
+}
+
+async function fetchImageParts(imageUrls: string[], referer: string) {
+  const parts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+
+  for (const imgUrl of imageUrls) {
+    try {
+      const parsed = new URL(imgUrl);
+      await checkHost(parsed.hostname);
+
+      const res = await fetch(parsed, {
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          Referer: referer,
+        },
+      });
+
+      if (!res.ok) continue;
+
+      const mimeType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+      if (!["image/jpeg", "image/jpg", "image/png", "image/webp"].includes(mimeType)) {
+        continue;
+      }
+
+      const buffer = Buffer.from(await res.arrayBuffer());
+      if (buffer.length < 4000 || buffer.length > 3_500_000) continue;
+
+      parts.push({
+        inlineData: {
+          mimeType: mimeType === "image/jpg" ? "image/jpeg" : mimeType,
+          data: buffer.toString("base64"),
+        },
+      });
+    } catch {
+      // تجاهل أي صورة تعذر تحميلها
+    }
+  }
+
+  return parts;
+}
+
 export async function POST(request: Request) {
   try {
     const key = process.env.GEMINI_API_KEY;
@@ -106,12 +201,14 @@ export async function POST(request: Request) {
     const html = await getPage(url);
     const $ = cheerio.load(html);
 
-    $("script, style, noscript, iframe, nav, footer, header, form").remove();
-
     const title =
       $("h1").first().text().trim() ||
       $("title").text().trim() ||
       "الفصل";
+
+    const imageUrls = extractImageUrls($, url);
+
+    $("script, style, noscript, iframe, nav, footer, header, form").remove();
 
     const selectors = [
       ".reading-content",
@@ -135,14 +232,29 @@ export async function POST(request: Request) {
       source = $("body").text().replace(/\s+/g, " ").trim();
     }
 
-    if (source.length < 80) {
+    const hasEnoughText = source.length >= 80;
+    const imageParts = !hasEnoughText ? await fetchImageParts(imageUrls, url.href) : [];
+
+    if (!hasEnoughText && imageParts.length === 0) {
       return NextResponse.json(
-        { error: "لم أتمكن من استخراج نص الفصل. قد يكون معروضًا كصور." },
+        {
+          error:
+            "لم أتمكن من قراءة نص الفصل أو صوره مباشرة من هذا الرابط (قد يكون محميًا أو يعتمد على تحميل خارجي).",
+        },
         { status: 422 }
       );
     }
 
-    source = source.slice(0, 24000);
+    const geminiParts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+
+    if (hasEnoughText) {
+      geminiParts.push({ text: source.slice(0, 24000) });
+    } else {
+      geminiParts.push({
+        text: "اقرأ الحوارات والنصوص الموجودة في صور صفحات الفصل بالترتيب، ثم ترجمها إلى العربية بسلاسة ووضوح كأنها مترجمة احترافيًا مع الحفاظ على أسماء الشخصيات والضمائر وتسلسل المشاهد. أخرج الترجمة العربية فقط دون أي مقدمات.",
+      });
+      geminiParts.push(...imageParts);
+    }
 
     const result = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,
@@ -152,19 +264,23 @@ export async function POST(request: Request) {
         signal: AbortSignal.timeout(45000),
         body: JSON.stringify({
           systemInstruction: {
-            parts: [{
-              text: "ترجم النص إلى العربية الفصحى السلسة. حافظ على الحوار والمعنى وأسماء الشخصيات وترتيب الفقرات. لا تلخص ولا تضف شرحًا. أخرج الترجمة فقط."
-            }]
+            parts: [
+              {
+                text: "أنت مترجم مانهوا محترف. ترجم إلى عربية سلسة وواضحة ومناسبة للسياق القصصي، وحافظ على أسماء الشخصيات وضمائرها وترتيب الأحداث دون تلخيص أو شرح إضافي.",
+              },
+            ],
           },
-          contents: [{
-            role: "user",
-            parts: [{ text: source }]
-          }],
+          contents: [
+            {
+              role: "user",
+              parts: geminiParts,
+            },
+          ],
           generationConfig: {
             temperature: 0.25,
-            maxOutputTokens: 8192
-          }
-        })
+            maxOutputTokens: 8192,
+          },
+        }),
       }
     );
 
@@ -187,11 +303,10 @@ export async function POST(request: Request) {
     }
 
     return NextResponse.json({ title, translatedText });
-
   } catch (error) {
     return NextResponse.json(
       {
-        error: error instanceof Error ? error.message : "حدث خطأ غير متوقع."
+        error: error instanceof Error ? error.message : "حدث خطأ غير متوقع.",
       },
       { status: 500 }
     );
