@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Languages,
   Link as LinkIcon,
@@ -154,6 +154,59 @@ function buildFallbackPanels(imageList: string[]): TranslatedPanel[] {
   }));
 }
 
+function normalizePanel(
+  p: unknown,
+  idx: number,
+  fallbackImg = ""
+): TranslatedPanel {
+  const obj = p && typeof p === "object" ? (p as Record<string, unknown>) : {};
+  const img =
+    typeof obj.image === "string" && obj.image.length > 0
+      ? obj.image
+      : fallbackImg;
+
+  const bubbles: BubbleItem[] = Array.isArray(obj.bubbles)
+    ? obj.bubbles
+        .map((b: unknown): BubbleItem | null => {
+          if (!b || typeof b !== "object") return null;
+          const bObj = b as Record<string, unknown>;
+          const arabic =
+            typeof bObj.arabic === "string" ? bObj.arabic.trim() : "";
+          if (!arabic) return null;
+          return {
+            xPct: typeof bObj.xPct === "number" ? bObj.xPct : 50,
+            yPct: typeof bObj.yPct === "number" ? bObj.yPct : 50,
+            arabic,
+          };
+        })
+        .filter((x: BubbleItem | null): x is BubbleItem => x !== null)
+    : [];
+
+  const captions = Array.isArray(obj.captions)
+    ? obj.captions.filter(
+        (c: unknown): c is string => typeof c === "string" && c.trim().length > 0
+      )
+    : bubbles.map((b: BubbleItem) => b.arabic);
+
+  return {
+    panelNumber:
+      typeof obj.panelNumber === "number" ? obj.panelNumber : idx + 1,
+    image: img,
+    captions,
+    bubbles,
+  };
+}
+
+function buildSummaryFromPanels(list: TranslatedPanel[]): string {
+  return list
+    .map((p) =>
+      p.captions.length > 0
+        ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
+        : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
+    )
+    .join("\n\n");
+}
+
 export default function Home() {
   const [url, setUrl] = useState("");
   const [activeUrl, setActiveUrl] = useState("");
@@ -167,6 +220,171 @@ export default function Home() {
   const [broadcastReady, setBroadcastReady] = useState(false);
   const [showSummaryList, setShowSummaryList] = useState(false);
   const [error, setError] = useState("");
+
+  const broadcastLockRef = useRef(false);
+
+  async function runBroadcastStream(
+    target: string,
+    basePanels: TranslatedPanel[]
+  ) {
+    if (!target || broadcastLockRef.current) return;
+    broadcastLockRef.current = true;
+    setBroadcasting(true);
+    setError("");
+
+    const workingPanels: TranslatedPanel[] = basePanels.map((p) => ({
+      ...p,
+      captions: [...p.captions],
+      bubbles: [...p.bubbles],
+    }));
+
+    try {
+      const response = await fetch("/api/translate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          url: target,
+          mode: "broadcast",
+          stream: true,
+        }),
+      });
+
+      const contentType = response.headers.get("content-type") || "";
+
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || "تعذر بث الترجمة العربية");
+      }
+
+      if (contentType.includes("application/x-ndjson") && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+
+            try {
+              const event = JSON.parse(trimmed) as Record<string, unknown>;
+
+              if (event.type === "meta") {
+                if (typeof event.title === "string" && event.title) {
+                  setChapter(event.title);
+                }
+                if (typeof event.nextChapterUrl === "string" && event.nextChapterUrl) {
+                  setNextUrl(event.nextChapterUrl);
+                }
+              } else if (event.type === "panel" && event.panel) {
+                const incoming = normalizePanel(
+                  event.panel,
+                  0,
+                  workingPanels[0]?.image || ""
+                );
+                const targetIdx = workingPanels.findIndex(
+                  (item) => item.panelNumber === incoming.panelNumber
+                );
+
+                if (targetIdx >= 0) {
+                  workingPanels[targetIdx] = {
+                    ...workingPanels[targetIdx],
+                    ...incoming,
+                    image: incoming.image || workingPanels[targetIdx].image,
+                  };
+                } else {
+                  workingPanels.push(incoming);
+                  workingPanels.sort((a, b) => a.panelNumber - b.panelNumber);
+                }
+
+                setPanels([...workingPanels]);
+                setBroadcastReady(true);
+              } else if (event.type === "done") {
+                const summary =
+                  typeof event.translation === "string" && event.translation.trim()
+                    ? event.translation
+                        .replace(/```json|```/gi, "")
+                        .replace(/\*\*/g, "")
+                        .trim()
+                    : buildSummaryFromPanels(workingPanels);
+                setTranslatedText(summary);
+                setBroadcastReady(true);
+              } else if (event.type === "error") {
+                throw new Error(
+                  typeof event.error === "string"
+                    ? event.error
+                    : "حدث خطأ أثناء بث الترجمة"
+                );
+              }
+            } catch (parseErr) {
+              if (parseErr instanceof Error && parseErr.message.includes("بث")) {
+                throw parseErr;
+              }
+            }
+          }
+        }
+
+        if (buffer.trim()) {
+          try {
+            const lastEvent = JSON.parse(buffer.trim()) as Record<string, unknown>;
+            if (lastEvent.type === "done" && typeof lastEvent.translation === "string") {
+              setTranslatedText(
+                lastEvent.translation.replace(/```json|```/gi, "").replace(/\*\*/g, "").trim()
+              );
+            }
+          } catch {
+            // ignore trailing fragment
+          }
+        }
+
+        setTranslatedText((prev) => prev || buildSummaryFromPanels(workingPanels));
+        setBroadcastReady(true);
+      } else {
+        const data = await response.json();
+        const rawTranslation =
+          typeof data.translation === "string"
+            ? data.translation
+            : typeof data.translatedText === "string"
+            ? data.translatedText
+            : "";
+
+        const finalTranslation = rawTranslation
+          .replace(/```json|```/gi, "")
+          .replace(/\*\*/g, "")
+          .trim();
+
+        const updatedPanels: TranslatedPanel[] = Array.isArray(data.panels)
+          ? data.panels.map((p: unknown, idx: number) =>
+              normalizePanel(
+                p,
+                idx,
+                workingPanels[idx]?.image || images[idx] || ""
+              )
+            )
+          : workingPanels;
+
+        setPanels(updatedPanels);
+        setTranslatedText(finalTranslation || buildSummaryFromPanels(updatedPanels));
+        setBroadcastReady(true);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "حدث خطأ أثناء بث الترجمة"
+      );
+    } finally {
+      setBroadcasting(false);
+      broadcastLockRef.current = false;
+    }
+  }
 
   async function loadChapter(targetUrl?: string) {
     const finalUrl = (targetUrl ?? url).trim();
@@ -187,6 +405,7 @@ export default function Home() {
       setUrl(targetUrl);
     }
 
+    broadcastLockRef.current = false;
     setLoadingChapter(true);
     setBroadcasting(false);
     setBroadcastReady(false);
@@ -213,42 +432,7 @@ export default function Home() {
       }
 
       const receivedPanels: TranslatedPanel[] = Array.isArray(data.panels)
-        ? data.panels.map((p: unknown, idx: number) => {
-            const obj =
-              p && typeof p === "object" ? (p as Record<string, unknown>) : {};
-            const img = typeof obj.image === "string" ? obj.image : "";
-            const bubbles: BubbleItem[] = Array.isArray(obj.bubbles)
-              ? obj.bubbles
-                  .map((b: unknown): BubbleItem | null => {
-                    if (!b || typeof b !== "object") return null;
-                    const bObj = b as Record<string, unknown>;
-                    const arabic =
-                      typeof bObj.arabic === "string" ? bObj.arabic.trim() : "";
-                    if (!arabic) return null;
-                    return {
-                      xPct: typeof bObj.xPct === "number" ? bObj.xPct : 50,
-                      yPct: typeof bObj.yPct === "number" ? bObj.yPct : 50,
-                      arabic,
-                    };
-                  })
-                  .filter((x: BubbleItem | null): x is BubbleItem => x !== null)
-              : [];
-
-            const captions = Array.isArray(obj.captions)
-              ? obj.captions.filter(
-                  (c: unknown): c is string =>
-                    typeof c === "string" && c.trim().length > 0
-                )
-              : bubbles.map((b: BubbleItem) => b.arabic);
-
-            return {
-              panelNumber:
-                typeof obj.panelNumber === "number" ? obj.panelNumber : idx + 1,
-              image: img,
-              captions,
-              bubbles,
-            };
-          })
+        ? data.panels.map((p: unknown, idx: number) => normalizePanel(p, idx))
         : [];
 
       const receivedImages: string[] =
@@ -265,22 +449,27 @@ export default function Home() {
         throw new Error("تم استلام الرد ولكن لم تظهر صور الفصل.");
       }
 
+      const initialPanels =
+        receivedPanels.length > 0
+          ? receivedPanels
+          : buildFallbackPanels(receivedImages);
+
       setActiveUrl(finalUrl);
       setChapter(data.title || "الفصل");
       setImages(receivedImages);
-      setPanels(
-        receivedPanels.length > 0
-          ? receivedPanels
-          : buildFallbackPanels(receivedImages)
-      );
+      setPanels(initialPanels);
       setNextUrl(
         typeof data.nextChapterUrl === "string" && data.nextChapterUrl
           ? data.nextChapterUrl
           : guessNextChapterUrl(finalUrl)
       );
+
+      setLoadingChapter(false);
+
+      // يبدأ بث الترجمة تلقائياً فوراً بدون انتظار ضغطة زر
+      void runBroadcastStream(finalUrl, initialPanels);
     } catch (err) {
       setError(err instanceof Error ? err.message : "حدث خطأ غير متوقع");
-    } finally {
       setLoadingChapter(false);
     }
   }
@@ -288,91 +477,8 @@ export default function Home() {
   async function startArabicBroadcast() {
     const target = (activeUrl || url).trim();
     if (!target || broadcasting) return;
-
-    setBroadcasting(true);
-    setError("");
-
-    try {
-      const response = await fetch("/api/translate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ url: target, mode: "broadcast" }),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || "تعذر بث الترجمة العربية");
-      }
-
-      const rawTranslation =
-        typeof data.translation === "string"
-          ? data.translation
-          : typeof data.translatedText === "string"
-          ? data.translatedText
-          : "";
-
-      const finalTranslation = rawTranslation
-        .replace(/```json|```/gi, "")
-        .replace(/\*\*/g, "")
-        .trim();
-
-      const updatedPanels: TranslatedPanel[] = Array.isArray(data.panels)
-        ? data.panels.map((p: unknown, idx: number) => {
-            const obj =
-              p && typeof p === "object" ? (p as Record<string, unknown>) : {};
-            const fallbackImg = panels[idx]?.image || images[idx] || "";
-            const img =
-              typeof obj.image === "string" && obj.image.length > 0
-                ? obj.image
-                : fallbackImg;
-
-            const bubbles: BubbleItem[] = Array.isArray(obj.bubbles)
-              ? obj.bubbles
-                  .map((b: unknown): BubbleItem | null => {
-                    if (!b || typeof b !== "object") return null;
-                    const bObj = b as Record<string, unknown>;
-                    const arabic =
-                      typeof bObj.arabic === "string" ? bObj.arabic.trim() : "";
-                    if (!arabic) return null;
-                    return {
-                      xPct: typeof bObj.xPct === "number" ? bObj.xPct : 50,
-                      yPct: typeof bObj.yPct === "number" ? bObj.yPct : 50,
-                      arabic,
-                    };
-                  })
-                  .filter((x: BubbleItem | null): x is BubbleItem => x !== null)
-              : [];
-
-            const captions = Array.isArray(obj.captions)
-              ? obj.captions.filter(
-                  (c: unknown): c is string =>
-                    typeof c === "string" && c.trim().length > 0
-                )
-              : bubbles.map((b: BubbleItem) => b.arabic);
-
-            return {
-              panelNumber:
-                typeof obj.panelNumber === "number" ? obj.panelNumber : idx + 1,
-              image: img,
-              captions,
-              bubbles,
-            };
-          })
-        : panels;
-
-      setPanels(updatedPanels);
-      setTranslatedText(finalTranslation);
-      setBroadcastReady(true);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "حدث خطأ أثناء بث الترجمة"
-      );
-    } finally {
-      setBroadcasting(false);
-    }
+    const base = panels.length > 0 ? panels : buildFallbackPanels(images);
+    await runBroadcastStream(target, base);
   }
 
   async function nextChapter() {
@@ -433,7 +539,7 @@ export default function Home() {
 
           <p className="mx-auto max-w-xl leading-8 text-gray-400">
             أدخلي رابط فصل المانهوا باللغة الإنجليزية، وسيعمل وِصال على عرض
-            الفصل وبث الترجمة العربية بشكل حي وواضح.
+            الفصل وبث الترجمة العربية تلقائياً بشكل حي وواضح.
           </p>
         </div>
 
@@ -499,7 +605,7 @@ export default function Home() {
                   {broadcasting ? (
                     <>
                       <Loader2 className="animate-spin" size={17} />
-                      جارٍ بث الترجمة...
+                      جارٍ بث الترجمة تلقائياً...
                     </>
                   ) : (
                     <>
@@ -578,6 +684,7 @@ export default function Home() {
             <div className="mt-8 flex justify-between gap-3">
               <button
                 onClick={() => {
+                  broadcastLockRef.current = false;
                   setTranslatedText("");
                   setImages([]);
                   setPanels([]);
