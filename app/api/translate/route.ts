@@ -176,15 +176,15 @@ function deOverlapBubbles(items: BubbleItem[]): BubbleItem[] {
   const placed: BubbleItem[] = [];
 
   for (const bubble of sorted) {
-    const adjustedX = clampNumber(bubble.xPct, 16, 84, 50);
-    let finalY = clampNumber(bubble.yPct, 10, 90, 50);
+    const adjustedX = clampNumber(bubble.xPct, 18, 82, 50);
+    let finalY = clampNumber(bubble.yPct, 12, 88, 50);
 
     for (const prev of placed) {
       const dx = Math.abs(adjustedX - prev.xPct);
       const dy = Math.abs(finalY - prev.yPct);
 
-      if (dx < 26 && dy < 11) {
-        finalY = clampNumber(prev.yPct + 12, 10, 90, finalY);
+      if (dx < 28 && dy < 12) {
+        finalY = clampNumber(prev.yPct + 13, 12, 88, finalY);
       }
     }
 
@@ -239,16 +239,16 @@ function parseBubblesFromBoxOrCoords(raw: string): BubbleItem[] {
               Number.isFinite(ymax) &&
               Number.isFinite(xmax)
             ) {
-              xPct = clampNumber(((xmin + xmax) / 2 / 1000) * 100, 16, 84, 50);
-              yPct = clampNumber(((ymin + ymax) / 2 / 1000) * 100, 10, 90, 50);
+              xPct = clampNumber(((xmin + xmax) / 2 / 1000) * 100, 18, 82, 50);
+              yPct = clampNumber(((ymin + ymax) / 2 / 1000) * 100, 12, 88, 50);
             }
           } else {
             let defaultY = 50;
             if (obj.position === "top") defaultY = 20;
             else if (obj.position === "bottom") defaultY = 80;
 
-            xPct = clampNumber(obj.xPct ?? obj.x, 16, 84, 50);
-            yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, defaultY);
+            xPct = clampNumber(obj.xPct ?? obj.x, 18, 82, 50);
+            yPct = clampNumber(obj.yPct ?? obj.y, 12, 88, defaultY);
           }
 
           rawItems.push({ xPct, yPct, arabic });
@@ -280,7 +280,7 @@ async function callGeminiOnAssistant(
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
       }),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(9500),
     });
 
     const data = await response.json().catch(() => ({}));
@@ -322,7 +322,7 @@ async function callMultiAssistantSmart(
     throw new Error("مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم");
   }
 
-  const maxAttempts = Math.min(pool.length * 2, 8);
+  const maxAttempts = Math.min(pool.length * 2, 6);
   let lastError = "فشل طلب الترجمة من المساعد الذكي";
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -336,18 +336,18 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 1800;
+      assistant.cooldownUntil = Date.now() + 1500;
       if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 1500));
+        await new Promise((r) => setTimeout(r, 1200));
       } else {
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 20));
       }
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 800;
-      await new Promise((r) => setTimeout(r, 100));
+      assistant.cooldownUntil = Date.now() + 700;
+      await new Promise((r) => setTimeout(r, 80));
       continue;
     }
 
@@ -384,11 +384,11 @@ async function fetchMangaDexChapter(
     const [atHomeRes, metaRes] = await Promise.all([
       fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
         headers,
-        signal: AbortSignal.timeout(9000),
+        signal: AbortSignal.timeout(8000),
       }),
       fetch(`https://api.mangadex.org/chapter/${chapterId}`, {
         headers,
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(6500),
       }).catch(() => null),
     ]);
 
@@ -549,7 +549,7 @@ async function fetchChapterSmart(
       const res = await fetch(targetUrl, {
         headers,
         redirect: "follow",
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(6500),
       });
       lastStatus = res.status;
 
@@ -751,7 +751,7 @@ async function tryFetchImageBuffer(
           "Sec-Fetch-Site": "cross-site",
         },
         redirect: "follow",
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(5500),
       });
 
       if (!res.ok) continue;
@@ -801,7 +801,7 @@ async function prepareCleanPanelImage(
         width: meta.width > 480 ? 480 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 60 })
+      .jpeg({ quality: 58 })
       .toBuffer(),
   ]);
 
@@ -817,37 +817,30 @@ async function translatePreparedPanelAccurate(
   geminiBuffer: Buffer,
   panelNumber: number
 ): Promise<TranslatedPanel> {
-  const promptText = `اقرأ وترجم كل فقاعة حوار أو نص إنجليزي في هذه اللوحة من الأعلى إلى الأسفل بسرعة ودقة:
-1. حدد مكان كل فقاعة عبر "box_2d": [ymin, xmin, ymax, xmax] (0-1000).
-2. اكتب "arabic" بترجمة عربية طبيعية ومفهومة للمانهوا بدون أي أرقام أو رموز أو كلمات إنجليزية خام.
+  const promptText = `أنت مترجم مانهوا محترف وذكي. اقرأ كل نص أو فقاعة حوار أو عبارة إنجليزية في هذه اللوحة (بما فيها النصوص المقسومة أو المكتوبة على الخلفية أو في أسفل اللوحة) وترجمها بأسلوب مانهوا عربي طبيعي ومفهوم وليس ترجمة حرفية جافة أو آلية:
+1. حدد مركز كل فقاعة أو عبارة عبر "box_2d": [ymin, xmin, ymax, xmax] (0-1000) حول النص أو الفقاعة نفسها.
+2. اكتب "arabic" بعربية سلسة وواضحة ومناسبة للسياق الدرامي/الكوميدي للمانهوا بدون أي رموز أو أرقام أو إنجليزي خام.
 
 أعد JSON فقط:
-[{"box_2d":[120,250,240,750],"arabic":"الترجمة"}]
-إذا لا يوجد نص أعد [].`;
+[{"box_2d":[120,250,240,750],"arabic":"ترجمة طبيعية للمانهوا"}]
+إذا لا يوجد نص إنجليزي ظاهر أعد [].`;
 
   let bubbles: BubbleItem[] = [];
 
-  for (let retry = 0; retry < 2; retry++) {
-    try {
-      const geminiRaw = await callMultiAssistantSmart(pool, [
-        {
-          inlineData: {
-            mimeType: "image/jpeg",
-            data: geminiBuffer.toString("base64"),
-          },
+  try {
+    const geminiRaw = await callMultiAssistantSmart(pool, [
+      {
+        inlineData: {
+          mimeType: "image/jpeg",
+          data: geminiBuffer.toString("base64"),
         },
-        { text: promptText },
-      ]);
+      },
+      { text: promptText },
+    ]);
 
-      bubbles = parseBubblesFromBoxOrCoords(geminiRaw);
-      if (bubbles.length > 0 || retry === 1) {
-        break;
-      }
-    } catch {
-      if (retry === 1) {
-        bubbles = [];
-      }
-    }
+    bubbles = parseBubblesFromBoxOrCoords(geminiRaw);
+  } catch {
+    bubbles = [];
   }
 
   return {
