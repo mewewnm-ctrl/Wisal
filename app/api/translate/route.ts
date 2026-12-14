@@ -6,11 +6,12 @@ export const maxDuration = 60;
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const MODEL_NAME = "gemini-3.5-flash-lite";
-const MAX_CHAPTER_PANELS = 18;
-const BATCH_SIZE = 3;
+const MAX_CHAPTER_PANELS = 15;
+const BATCH_SIZE = 2;
 
 interface PanelCaption {
-  position: "top" | "middle" | "bottom";
+  xPct: number;
+  yPct: number;
   boxBg: "light" | "dark";
   arabic: string;
 }
@@ -30,20 +31,45 @@ function escapeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
+function clampNumber(
+  val: unknown,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  const num = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
 function wrapArabic(text: string, maxChars: number): string[] {
-  const words = text.replace(/\*\*/g, "").trim().split(/\s+/).filter(Boolean);
+  const words = text
+    .replace(/\*\*/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .filter(Boolean);
+
   const lines: string[] = [];
   let current = "";
 
   for (const w of words) {
-    const next = current ? `${current} ${w}` : w;
-    if (next.length <= maxChars) {
-      current = next;
+    const candidate = current ? `${current} ${w}` : w;
+    if (candidate.length <= maxChars) {
+      current = candidate;
     } else {
       if (current) lines.push(current);
-      current = w;
+      if (w.length > maxChars) {
+        for (let i = 0; i < w.length; i += maxChars) {
+          lines.push(w.slice(i, i + maxChars));
+        }
+        current = "";
+      } else {
+        current = w;
+      }
     }
   }
+
   if (current) lines.push(current);
   return lines.slice(0, 6);
 }
@@ -66,15 +92,19 @@ function parseCaptions(raw: string): PanelCaption[] {
             item && typeof item === "object"
               ? (item as Record<string, unknown>)
               : {};
-          const pos: "top" | "middle" | "bottom" =
-            obj.position === "top" || obj.position === "bottom"
-              ? obj.position
-              : "middle";
+
+          let defaultY = 50;
+          if (obj.position === "top") defaultY = 18;
+          else if (obj.position === "bottom") defaultY = 80;
+
+          const xPct = clampNumber(obj.xPct ?? obj.x, 15, 85, 50);
+          const yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, defaultY);
           const bg: "light" | "dark" =
             obj.boxBg === "dark" ? "dark" : "light";
           const arabic =
             typeof obj.arabic === "string" ? obj.arabic.trim() : "";
-          return { position: pos, boxBg: bg, arabic };
+
+          return { xPct, yPct, boxBg: bg, arabic };
         })
         .filter(
           (x) =>
@@ -83,7 +113,7 @@ function parseCaptions(raw: string): PanelCaption[] {
         );
     }
   } catch {
-    // fallback
+    // fallback if JSON parsing fails
   }
 
   if (!cleaned || /^(لا توجد نصوص|\[\]|no text|none)$/i.test(cleaned)) {
@@ -92,7 +122,8 @@ function parseCaptions(raw: string): PanelCaption[] {
 
   return [
     {
-      position: "bottom",
+      xPct: 50,
+      yPct: 82,
       boxBg: "dark",
       arabic: cleaned.slice(0, 220),
     },
@@ -106,8 +137,8 @@ async function renderOverlaysOnPanel(
   let pipeline = sharp(imageBuffer);
   const initialMeta = await pipeline.metadata();
 
-  if (initialMeta.width && initialMeta.width > 920) {
-    pipeline = pipeline.resize({ width: 920, withoutEnlargement: true });
+  if (initialMeta.width && initialMeta.width > 900) {
+    pipeline = pipeline.resize({ width: 900, withoutEnlargement: true });
   }
 
   const resizedBuffer = await pipeline.toBuffer();
@@ -117,55 +148,60 @@ async function renderOverlaysOnPanel(
   const height = meta.height || 1000;
 
   if (captions.length === 0) {
-    const out = await image.jpeg({ quality: 80 }).toBuffer();
+    const out = await image.jpeg({ quality: 82 }).toBuffer();
     return `data:image/jpeg;base64,${out.toString("base64")}`;
   }
 
-  const fontSize = Math.max(17, Math.min(26, Math.round(width / 30)));
+  const fontSize = Math.max(18, Math.min(28, Math.round(width / 28)));
   const lineHeight = Math.round(fontSize * 1.45);
-  const maxChars = Math.max(22, Math.floor((width * 0.74) / (fontSize * 0.6)));
-  const boxWidth = Math.round(width * 0.82);
-  const boxX = Math.round((width - boxWidth) / 2);
+  const boxWidth = Math.min(
+    Math.round(width * 0.86),
+    Math.max(220, Math.round(width * 0.68))
+  );
+  const maxChars = Math.max(
+    18,
+    Math.floor((boxWidth - 32) / (fontSize * 0.56))
+  );
 
   const svgBlocks = captions
     .map((cap, idx) => {
       const lines = wrapArabic(cap.arabic, maxChars);
+      const padY = 14;
       const boxHeight = Math.max(
-        lineHeight + 18,
-        lines.length * lineHeight + 18
+        lineHeight + padY * 2,
+        lines.length * lineHeight + padY * 2
       );
 
-      let baseY = Math.round(height * 0.45 - boxHeight / 2);
-      if (cap.position === "top") {
-        baseY = Math.round(height * 0.12);
-      } else if (cap.position === "bottom") {
-        baseY = Math.round(height * 0.75);
-      }
+      const centerX = Math.round((cap.xPct / 100) * width);
+      const boxX = Math.max(
+        12,
+        Math.min(width - boxWidth - 12, Math.round(centerX - boxWidth / 2))
+      );
 
+      const centerY = Math.round((cap.yPct / 100) * height) + idx * 10;
       const boxY = Math.max(
-        10,
-        Math.min(height - boxHeight - 10, baseY + idx * 14)
+        12,
+        Math.min(height - boxHeight - 12, Math.round(centerY - boxHeight / 2))
       );
 
-      const fillRect =
-        cap.boxBg === "dark"
-          ? "rgba(12, 11, 16, 0.82)"
-          : "rgba(255, 255, 255, 0.88)";
-      const borderStroke =
-        cap.boxBg === "dark"
-          ? "rgba(192, 132, 252, 0.5)"
-          : "rgba(17, 24, 39, 0.25)";
-      const textColor = cap.boxBg === "dark" ? "#ffffff" : "#111827";
+      const isDark = cap.boxBg === "dark";
+      const fillRect = isDark
+        ? "rgba(15, 13, 22, 0.90)"
+        : "rgba(255, 255, 255, 0.94)";
+      const borderStroke = isDark
+        ? "rgba(192, 132, 252, 0.65)"
+        : "rgba(31, 41, 55, 0.35)";
+      const textColor = isDark ? "#ffffff" : "#111827";
 
-      const textX = boxX + boxWidth - 16;
-      const firstLineY = boxY + 14 + fontSize * 0.85;
+      const textCenterX = Math.round(boxX + boxWidth / 2);
+      const firstLineBaseline = Math.round(boxY + padY + fontSize * 0.82);
 
       const tspans = lines
         .map(
           (line, lIdx) =>
-            `<tspan x="${textX}" y="${firstLineY + lIdx * lineHeight}">${escapeXml(
-              line
-            )}</tspan>`
+            `<tspan x="${textCenterX}" y="${
+              firstLineBaseline + lIdx * lineHeight
+            }">${escapeXml(line)}</tspan>`
         )
         .join("");
 
@@ -179,16 +215,17 @@ async function renderOverlaysOnPanel(
           ry="14"
           fill="${fillRect}"
           stroke="${borderStroke}"
-          stroke-width="1.2"
+          stroke-width="1.5"
         />
         <text
+          x="${textCenterX}"
+          y="${firstLineBaseline}"
+          text-anchor="middle"
           direction="rtl"
-          unicode-bidi="plaintext"
-          text-anchor="end"
           fill="${textColor}"
           font-size="${fontSize}"
           font-weight="700"
-          font-family="Noto Sans Arabic, DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
+          font-family="Noto Sans Arabic, Noto Naskh Arabic, DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
         >
           ${tspans}
         </text>
@@ -197,14 +234,12 @@ async function renderOverlaysOnPanel(
     .join("");
 
   const svgOverlay = Buffer.from(
-    `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
-      ${svgBlocks}
-    </svg>`
+    `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">${svgBlocks}</svg>`
   );
 
   const composited = await image
     .composite([{ input: svgOverlay, top: 0, left: 0 }])
-    .jpeg({ quality: 80 })
+    .jpeg({ quality: 82 })
     .toBuffer();
 
   return `data:image/jpeg;base64,${composited.toString("base64")}`;
@@ -227,7 +262,7 @@ async function callGeminiWithRetry(
 
     if (response.status === 429 || response.status >= 500) {
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+        await new Promise((r) => setTimeout(r, 2500 * (attempt + 1)));
         continue;
       }
     }
@@ -548,9 +583,10 @@ async function processSinglePanel(
       },
     },
     {
-      text: `أنت مترجم مانهوا محترف. افحص هذه اللوحة بدقة واستخرج كل حوار أو كلام أو نص إنجليزي ظاهر (داخل فقاعات الكلام أو مربعات السرد أو المؤثرات النصية المهمة) وترجمه إلى العربية الفصحى السلسة والطبيعية المناسبة لأجواء المانهوا.
+      text: `أنت مترجم مانهوا محترف. افحص هذه اللوحة بدقة واستخرج كل حوار أو نص إنجليزي ظاهر (داخل فقاعات الكلام أو مربعات السرد أو النصوص الواضحة) وترجمه إلى العربية الفصحى السلسة والطبيعية المناسبة لأجواء المانهوا، مع تحديد موقعه التقريبي كنسبة مئوية (من 0 إلى 100) من عرض الصورة (xPct) وارتفاعها (yPct).
 أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
-[{"position":"top" | "middle" | "bottom","boxBg":"light" | "dark","arabic":"الترجمة العربية"}]
+[{"xPct":50,"yPct":25,"boxBg":"light" | "dark","arabic":"الترجمة العربية"}]
+استخدم "boxBg":"dark" إذا كانت خلفية الموضع فاتحة أو مشرقة، و"boxBg":"light" إذا كانت الخلفية داكنة.
 إذا لم يكن هناك أي نص إنجليزي أو حوار في اللوحة، أرجع [].`,
     },
   ]);
@@ -636,7 +672,7 @@ export async function POST(req: NextRequest) {
       }
 
       if (i + BATCH_SIZE < candidateUrls.length) {
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 800));
       }
     }
 
