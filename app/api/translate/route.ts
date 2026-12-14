@@ -203,7 +203,7 @@ export async function POST(req: NextRequest) {
       "استخرج جميع الحوارات والنصوص الإنجليزية الظاهرة في صور المانهوا وترجمها إلى اللغة العربية بأسلوب واضح وسلس، واذكر رقم كل صورة متبوعًا بترجمتها.";
 
     const geminiResponse = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(
         apiKey
       )}`,
       {
