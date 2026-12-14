@@ -74,7 +74,7 @@ function SakuraPetals() {
         }
       `}</style>
 
-      {petals.map((petal) => (
+      {petals.map((petal: Petal) => (
         <span
           key={petal.id}
           style={
@@ -115,7 +115,7 @@ function guessNextChapterUrl(currentUrl: string): string | null {
     if (pathPattern.test(parsed.pathname)) {
       parsed.pathname = parsed.pathname.replace(
         pathPattern,
-        (_, prefix: string, numStr: string) => {
+        (_match: string, prefix: string, numStr: string) => {
           const nextNum = parseInt(numStr, 10) + 1;
           return `${prefix}${nextNum}`;
         }
@@ -132,7 +132,7 @@ function guessNextChapterUrl(currentUrl: string): string | null {
     if (fallbackPattern.test(full)) {
       return full.replace(
         fallbackPattern,
-        (_, prefix: string, numStr: string) => {
+        (_match: string, prefix: string, numStr: string) => {
           const nextNum = parseInt(numStr, 10) + 1;
           return `${prefix}${nextNum}`;
         }
@@ -143,6 +143,15 @@ function guessNextChapterUrl(currentUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+function buildFallbackPanels(imageList: string[]): TranslatedPanel[] {
+  return imageList.map((imgUrl: string, idx: number) => ({
+    panelNumber: idx + 1,
+    image: imgUrl,
+    captions: [],
+    bubbles: [],
+  }));
 }
 
 export default function Home() {
@@ -217,14 +226,12 @@ export default function Home() {
                       typeof bObj.arabic === "string" ? bObj.arabic.trim() : "";
                     if (!arabic) return null;
                     return {
-                      xPct:
-                        typeof bObj.xPct === "number" ? bObj.xPct : 50,
-                      yPct:
-                        typeof bObj.yPct === "number" ? bObj.yPct : 50,
+                      xPct: typeof bObj.xPct === "number" ? bObj.xPct : 50,
+                      yPct: typeof bObj.yPct === "number" ? bObj.yPct : 50,
                       arabic,
                     };
                   })
-                  .filter((x): x is BubbleItem => x !== null)
+                  .filter((x: BubbleItem | null): x is BubbleItem => x !== null)
               : [];
 
             const captions = Array.isArray(obj.captions)
@@ -232,13 +239,11 @@ export default function Home() {
                   (c: unknown): c is string =>
                     typeof c === "string" && c.trim().length > 0
                 )
-              : bubbles.map((b) => b.arabic);
+              : bubbles.map((b: BubbleItem) => b.arabic);
 
             return {
               panelNumber:
-                typeof obj.panelNumber === "number"
-                  ? obj.panelNumber
-                  : idx + 1,
+                typeof obj.panelNumber === "number" ? obj.panelNumber : idx + 1,
               image: img,
               captions,
               bubbles,
@@ -248,7 +253,7 @@ export default function Home() {
 
       const receivedImages: string[] =
         receivedPanels.length > 0
-          ? receivedPanels.map((p) => p.image).filter(Boolean)
+          ? receivedPanels.map((p: TranslatedPanel) => p.image).filter(Boolean)
           : Array.isArray(data.images)
           ? data.images.filter(
               (item: unknown): item is string =>
@@ -266,12 +271,7 @@ export default function Home() {
       setPanels(
         receivedPanels.length > 0
           ? receivedPanels
-          : receivedImages.map((img: string, i: number) => ({
-              panelNumber: i + 1,
-              image: img,
-              captions: [],
-              bubbles: [],
-            }))
+          : buildFallbackPanels(receivedImages)
       );
       setNextUrl(
         typeof data.nextChapterUrl === "string" && data.nextChapterUrl
@@ -338,14 +338,12 @@ export default function Home() {
                       typeof bObj.arabic === "string" ? bObj.arabic.trim() : "";
                     if (!arabic) return null;
                     return {
-                      xPct:
-                        typeof bObj.xPct === "number" ? bObj.xPct : 50,
-                      yPct:
-                        typeof bObj.yPct === "number" ? bObj.yPct : 50,
+                      xPct: typeof bObj.xPct === "number" ? bObj.xPct : 50,
+                      yPct: typeof bObj.yPct === "number" ? bObj.yPct : 50,
                       arabic,
                     };
                   })
-                  .filter((x): x is BubbleItem => x !== null)
+                  .filter((x: BubbleItem | null): x is BubbleItem => x !== null)
               : [];
 
             const captions = Array.isArray(obj.captions)
@@ -353,13 +351,11 @@ export default function Home() {
                   (c: unknown): c is string =>
                     typeof c === "string" && c.trim().length > 0
                 )
-              : bubbles.map((b) => b.arabic);
+              : bubbles.map((b: BubbleItem) => b.arabic);
 
             return {
               panelNumber:
-                typeof obj.panelNumber === "number"
-                  ? obj.panelNumber
-                  : idx + 1,
+                typeof obj.panelNumber === "number" ? obj.panelNumber : idx + 1,
               image: img,
               captions,
               bubbles,
@@ -398,6 +394,8 @@ export default function Home() {
   }
 
   const isBusy = loadingChapter || broadcasting;
+  const displayPanels: TranslatedPanel[] =
+    panels.length > 0 ? panels : buildFallbackPanels(images);
 
   return (
     <main dir="rtl" className="relative min-h-screen bg-[#0c0b10] text-white">
@@ -484,7 +482,7 @@ export default function Home() {
           )}
         </div>
 
-        {(panels.length > 0 || images.length > 0) && (
+        {displayPanels.length > 0 && (
           <section className="mt-8 rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 md:p-8">
             <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5">
               <div className="flex items-center gap-3">
@@ -515,7 +513,7 @@ export default function Home() {
 
                 {broadcastReady && translatedText && (
                   <button
-                    onClick={() => setShowSummaryList((prev) => !prev)}
+                    onClick={() => setShowSummaryList((prev: boolean) => !prev)}
                     className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#0e0d13] px-3.5 py-2.5 text-xs font-semibold text-gray-200 transition hover:border-purple-500/40"
                   >
                     {showSummaryList ? (
@@ -535,15 +533,7 @@ export default function Home() {
             </div>
 
             <div className="mb-8 flex flex-col items-center gap-5">
-              {(panels.length > 0
-                ? panels
-                : images.map((img: string, i: number) => ({
-                    panelNumber: i + 1,
-                    image: img,
-                    captions: [],
-                    bubbles: [],
-                  }))
-              ).map((panel) => (
+              {displayPanels.map((panel: TranslatedPanel) => (
                 <div
                   key={panel.panelNumber}
                   className="relative w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13]"
@@ -560,7 +550,7 @@ export default function Home() {
                       aria-label={`ترجمة اللوحة ${panel.panelNumber}`}
                       className="pointer-events-none absolute inset-0"
                     >
-                      {panel.bubbles.map((bubble, bIdx) => (
+                      {panel.bubbles.map((bubble: BubbleItem, bIdx: number) => (
                         <div
                           key={bIdx}
                           style={{
