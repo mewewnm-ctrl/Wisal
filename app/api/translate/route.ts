@@ -118,14 +118,41 @@ function sanitizeArabicText(text: string): string {
     .replace(/\*\*/g, "")
     .replace(/[{}\[\]"]/g, "")
     .replace(
-      /\b(xPct|yPct|boxBg|arabic|position|text|panel|panelNumber|lines)\s*:\s*[^,\n]+/gi,
+      /\b(xPct|yPct|box_2d|boxBg|arabic|position|text)\s*:\s*[^,\n]+/gi,
       ""
     )
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function parseSinglePanelResponse(raw: string): BubbleItem[] {
+function deOverlapBubbles(items: BubbleItem[]): BubbleItem[] {
+  const sorted = [...items].sort((a, b) => a.yPct - b.yPct);
+  const placed: BubbleItem[] = [];
+
+  for (const bubble of sorted) {
+    let adjustedY = clampNumber(bubble.yPct, 10, 90, 50);
+    let adjustedX = clampNumber(bubble.xPct, 16, 84, 50);
+
+    for (const prev of placed) {
+      const dx = Math.abs(adjustedX - prev.xPct);
+      const dy = Math.abs(adjustedY - prev.yPct);
+
+      if (dx < 26 && dy < 11) {
+        adjustedY = clampNumber(prev.yPct + 12, 10, 90, adjustedY);
+      }
+    }
+
+    placed.push({
+      xPct: adjustedX,
+      yPct: adjustedY,
+      arabic: bubble.arabic,
+    });
+  }
+
+  return placed;
+}
+
+function parseBubblesFromBoxOrCoords(raw: string): BubbleItem[] {
   const cleaned = raw.replace(/```json|```/gi, "").trim();
 
   try {
@@ -133,38 +160,59 @@ function parseSinglePanelResponse(raw: string): BubbleItem[] {
     if (jsonMatch) {
       const parsed: unknown = JSON.parse(jsonMatch[0]);
       if (Array.isArray(parsed)) {
-        const items = parsed
-          .map((item): BubbleItem | null => {
-            if (!item || typeof item !== "object") return null;
-            const obj = item as Record<string, unknown>;
+        const rawItems: BubbleItem[] = [];
 
+        for (const item of parsed) {
+          if (!item || typeof item !== "object") continue;
+          const obj = item as Record<string, unknown>;
+
+          const rawArabic =
+            typeof obj.arabic === "string"
+              ? obj.arabic
+              : typeof obj.text === "string"
+              ? obj.text
+              : "";
+
+          const arabic = sanitizeArabicText(rawArabic);
+          if (
+            !arabic ||
+            /^(لا توجد نصوص|no text|none|null|\[\])$/i.test(arabic)
+          ) {
+            continue;
+          }
+
+          let xPct = 50;
+          let yPct = 50;
+
+          if (Array.isArray(obj.box_2d) && obj.box_2d.length >= 4) {
+            const ymin = Number(obj.box_2d[0]);
+            const xmin = Number(obj.box_2d[1]);
+            const ymax = Number(obj.box_2d[2]);
+            const xmax = Number(obj.box_2d[3]);
+
+            if (
+              Number.isFinite(ymin) &&
+              Number.isFinite(xmin) &&
+              Number.isFinite(ymax) &&
+              Number.isFinite(xmax)
+            ) {
+              xPct = clampNumber(((xmin + xmax) / 2 / 1000) * 100, 16, 84, 50);
+              yPct = clampNumber(((ymin + ymax) / 2 / 1000) * 100, 10, 90, 50);
+            }
+          } else {
             let defaultY = 50;
             if (obj.position === "top") defaultY = 20;
             else if (obj.position === "bottom") defaultY = 80;
 
-            const xPct = clampNumber(obj.xPct ?? obj.x, 16, 84, 50);
-            const yPct = clampNumber(obj.yPct ?? obj.y, 12, 88, defaultY);
-            const rawArabic =
-              typeof obj.arabic === "string"
-                ? obj.arabic
-                : typeof obj.text === "string"
-                ? obj.text
-                : "";
+            xPct = clampNumber(obj.xPct ?? obj.x, 16, 84, 50);
+            yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, defaultY);
+          }
 
-            const arabic = sanitizeArabicText(rawArabic);
-            if (
-              !arabic ||
-              /^(لا توجد نصوص|no text|none|null|\[\])$/i.test(arabic)
-            ) {
-              return null;
-            }
+          rawItems.push({ xPct, yPct, arabic });
+        }
 
-            return { xPct, yPct, arabic };
-          })
-          .filter((x): x is BubbleItem => x !== null);
-
-        if (items.length > 0) {
-          return items;
+        if (rawItems.length > 0) {
+          return deOverlapBubbles(rawItems);
         }
       }
     }
@@ -185,79 +233,9 @@ function parseSinglePanelResponse(raw: string): BubbleItem[] {
     {
       xPct: 50,
       yPct: 50,
-      arabic: fallbackCleaned.slice(0, 220),
+      arabic: fallbackCleaned.slice(0, 200),
     },
   ];
-}
-
-function parseBatchPanelsResponse(
-  raw: string,
-  expectedCount: number
-): BubbleItem[][] {
-  const result: BubbleItem[][] = Array.from(
-    { length: expectedCount },
-    () => []
-  );
-  const cleaned = raw.replace(/```json|```/gi, "").trim();
-
-  try {
-    const objMatch = cleaned.match(/\{[\s\S]*\}/);
-    if (objMatch) {
-      const parsed = JSON.parse(objMatch[0]) as Record<string, unknown>;
-      const panelsObj =
-        parsed && typeof parsed.panels === "object" && parsed.panels !== null
-          ? (parsed.panels as Record<string, unknown>)
-          : parsed;
-
-      if (panelsObj && typeof panelsObj === "object") {
-        for (let idx = 0; idx < expectedCount; idx++) {
-          const key = String(idx + 1);
-          const panelData = panelsObj[key];
-
-          if (Array.isArray(panelData)) {
-            const lines = panelData
-              .map((entry) => {
-                if (typeof entry === "string") return sanitizeArabicText(entry);
-                if (entry && typeof entry === "object") {
-                  const eObj = entry as Record<string, unknown>;
-                  const candidate =
-                    typeof eObj.arabic === "string"
-                      ? eObj.arabic
-                      : typeof eObj.text === "string"
-                      ? eObj.text
-                      : "";
-                  return sanitizeArabicText(candidate);
-                }
-                return "";
-              })
-              .filter(
-                (t) =>
-                  t &&
-                  !/^(لا توجد نصوص|no text|none|null|\[\])$/i.test(t)
-              );
-
-            result[idx] = lines.map((arabic, lineIdx) => ({
-              xPct: 50,
-              yPct: clampNumber(
-                20 + lineIdx * ((60 / Math.max(lines.length, 1))),
-                15,
-                85,
-                50
-              ),
-              arabic,
-            }));
-          }
-        }
-        return result;
-      }
-    }
-  } catch {
-    // fallback
-  }
-
-  return parseSinglePanelResponse(cleaned).length > 0
-    ? [parseSinglePanelResponse(cleaned), ...result.slice(1)]
-    : result;
 }
 
 async function callGeminiOnAssistant(
@@ -303,7 +281,7 @@ async function callMultiAssistantSmart(
     throw new Error("مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم");
   }
 
-  const maxAttempts = Math.min(pool.length * 2, 4);
+  const maxAttempts = Math.min(pool.length * 2, 6);
   let lastError = "فشل طلب الترجمة من المساعد الذكي";
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -317,18 +295,18 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 9000;
+      assistant.cooldownUntil = Date.now() + 5000;
       if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 9000));
+        await new Promise((r) => setTimeout(r, 5000));
       } else {
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 150));
       }
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 2500;
-      await new Promise((r) => setTimeout(r, 500));
+      assistant.cooldownUntil = Date.now() + 2000;
+      await new Promise((r) => setTimeout(r, 350));
       continue;
     }
 
@@ -647,49 +625,41 @@ async function prepareCleanPanelImage(
   };
 }
 
-async function translateBatchPanels(
+async function translatePreparedPanelAccurate(
   pool: AssistantKey[],
-  batch: Array<{
-    panelNumber: number;
-    displayImage: string;
-    geminiBuffer: Buffer;
-  }>
-): Promise<TranslatedPanel[]> {
-  const parts: Array<Record<string, unknown>> = [];
-
-  batch.forEach((item, idx) => {
-    parts.push({
-      text: `الصورة رقم ${idx + 1} (لوحة الفصل رقم ${item.panelNumber}):`,
-    });
-    parts.push({
+  displayImage: string,
+  geminiBuffer: Buffer,
+  panelNumber: number
+): Promise<TranslatedPanel> {
+  const geminiRaw = await callMultiAssistantSmart(pool, [
+    {
       inlineData: {
         mimeType: "image/jpeg",
-        data: item.geminiBuffer.toString("base64"),
+        data: geminiBuffer.toString("base64"),
       },
-    });
-  });
+    },
+    {
+      text: `أنت مترجم مانهوا محترف وخبير في صياغة الحوارات العربية الطبيعية.
+افحص هذه اللوحة من الأعلى إلى الأسفل بدقة:
+1. حدد كل فقاعة كلام أو مربع نص إنجليزي ظاهر فعلياً داخل الصورة.
+2. أعطِ لكل فقاعة مستقلة "box_2d": [ymin, xmin, ymax, xmax] على مقياس من 0 إلى 1000 يحيط بالفقاعة نفسها بدقة.
+3. اكتب "arabic" بترجمة عربية طبيعية وسلسة ومناسبة لأجواء المانهوا (تجنب الترجمة الحرفية الركيكة أو إبقاء نص إنجليزي أو فواصل غريبة).
+4. اجعل كل جملة واضحة ومختصرة لتناسب داخل الفقاعة.
 
-  parts.push({
-    text: `أنت مترجم مانهوا محترف وذكي جداً.
-تُعرض أمامك ${batch.length} لوحات متتالية من نفس الفصل.
-استخرج كل حوار أو نص إنجليزي ظاهر في كل لوحة على حدة بالترتيب من الأعلى للأسفل، وترجمه إلى العربية الطبيعية والسلسة المناسبة لأجواء المانهوا (مع الحفاظ على تسلسل الحوار وفهم سياق المشهد).
-أرجع JSON فقط بهذا الشكل الدقيق بدون أي شرح أو markdown:
-{"panels":{"1":["جملة 1","جملة 2"],"2":["جملة 1"]}}
-إذا لم يكن في لوحة معينة أي نص إنجليزي ظاهر، اجعل مصفوفتها [].`,
-  });
+أعد JSON فقط بدون أي شرح أو markdown:
+[{"box_2d":[120,250,240,750],"arabic":"الترجمة العربية السلسة"}]
+إذا لم يكن هناك نص إنجليزي ظاهر داخل اللوحة، أعد [].`,
+    },
+  ]);
 
-  const rawText = await callMultiAssistantSmart(pool, parts);
-  const parsedGroups = parseBatchPanelsResponse(rawText, batch.length);
+  const bubbles = parseBubblesFromBoxOrCoords(geminiRaw);
 
-  return batch.map((item, idx) => {
-    const bubbles = parsedGroups[idx] || [];
-    return {
-      panelNumber: item.panelNumber,
-      image: item.displayImage,
-      captions: bubbles.map((b) => b.arabic),
-      bubbles,
-    };
-  });
+  return {
+    panelNumber,
+    image: displayImage,
+    captions: bubbles.map((b) => b.arabic),
+    bubbles,
+  };
 }
 
 export async function POST(req: NextRequest) {
@@ -877,8 +847,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const BATCH_SIZE = 2;
-
     if (streamMode) {
       const encoder = new TextEncoder();
       const readable = new ReadableStream({
@@ -897,23 +865,26 @@ export async function POST(req: NextRequest) {
               )
             );
 
-            for (let i = 0; i < preparedPanels.length; i += BATCH_SIZE) {
-              const batch = preparedPanels.slice(i, i + BATCH_SIZE);
-              const translatedBatch = await translateBatchPanels(pool, batch);
+            for (let i = 0; i < preparedPanels.length; i++) {
+              const p = preparedPanels[i];
+              const translated = await translatePreparedPanelAccurate(
+                pool,
+                p.displayImage,
+                p.geminiBuffer,
+                p.panelNumber
+              );
+              finalPanels.push(translated);
 
-              for (const translated of translatedBatch) {
-                finalPanels.push(translated);
-                controller.enqueue(
-                  encoder.encode(
-                    JSON.stringify({
-                      type: "panel",
-                      panel: translated,
-                      progress: finalPanels.length,
-                      total: preparedPanels.length,
-                    }) + "\n"
-                  )
-                );
-              }
+              controller.enqueue(
+                encoder.encode(
+                  JSON.stringify({
+                    type: "panel",
+                    panel: translated,
+                    progress: i + 1,
+                    total: preparedPanels.length,
+                  }) + "\n"
+                )
+              );
             }
 
             const translationSummary = finalPanels
@@ -967,10 +938,15 @@ export async function POST(req: NextRequest) {
     }
 
     const translatedPanels: TranslatedPanel[] = [];
-    for (let i = 0; i < preparedPanels.length; i += BATCH_SIZE) {
-      const batch = preparedPanels.slice(i, i + BATCH_SIZE);
-      const translatedBatch = await translateBatchPanels(pool, batch);
-      translatedPanels.push(...translatedBatch);
+    for (let i = 0; i < preparedPanels.length; i++) {
+      const p = preparedPanels[i];
+      const translated = await translatePreparedPanelAccurate(
+        pool,
+        p.displayImage,
+        p.geminiBuffer,
+        p.panelNumber
+      );
+      translatedPanels.push(translated);
     }
 
     const translationSummary = translatedPanels
