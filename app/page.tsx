@@ -433,8 +433,8 @@ export default function Home() {
           </h2>
 
           <p className="mx-auto max-w-xl leading-8 text-gray-400">
-            ضعي رابط فصل المانهوا من موقعك المفضل لتتابعي الفصل وكأنكِ من
-            مصدره مع مسح وترجمة عربية سلسة وجاهزة دفعة واحدة.
+            ضعي رابط فصل المانهوا من موقعك المفضل ليظهر الفصل قطعة متصلة واحدة
+            مع ترجمة عربية سلسة وجاهزة دفعة واحدة.
           </p>
         </div>
 
@@ -466,7 +466,7 @@ export default function Home() {
             {loadingChapter ? (
               <>
                 <Loader2 className="animate-spin" size={20} />
-                جارٍ مسح الفصل وترجمته...
+                جارٍ تجهيز الفصل قطعة واحدة مع الترجمة...
               </>
             ) : (
               <>
@@ -541,41 +541,46 @@ export default function Home() {
               </div>
             </div>
 
-            <div className="mb-8 flex flex-col items-center gap-5">
-              {panels.map((panel: TranslatedPanel) => (
-                <div
-                  key={panel.panelNumber}
-                  className="relative w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13]"
-                >
-                  <img
-                    src={panel.image}
-                    alt={`لوحة ${panel.panelNumber}`}
-                    referrerPolicy="no-referrer"
-                    className="block w-full object-contain"
-                  />
+            {/* التشابتر كامل قطعة متصلة واحدة مع الترجمة */}
+            <div className="mb-8 mx-auto w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13] shadow-xl">
+              <div className="flex flex-col items-center gap-0">
+                {panels.map((panel: TranslatedPanel) => (
+                  <div
+                    key={panel.panelNumber}
+                    className="relative w-full overflow-hidden bg-[#0e0d13]"
+                  >
+                    <img
+                      src={panel.image}
+                      alt={`لوحة ${panel.panelNumber}`}
+                      referrerPolicy="no-referrer"
+                      className="-mb-px block w-full object-contain"
+                    />
 
-                  {panel.bubbles.length > 0 && (
-                    <div
-                      aria-label={`ترجمة اللوحة ${panel.panelNumber}`}
-                      className="pointer-events-none absolute inset-0"
-                    >
-                      {panel.bubbles.map((bubble: BubbleItem, bIdx: number) => (
-                        <div
-                          key={bIdx}
-                          style={{
-                            left: `${bubble.xPct}%`,
-                            top: `${bubble.yPct}%`,
-                            transform: "translate(-50%, -50%)",
-                          }}
-                          className="absolute max-w-[82%] rounded-xl border border-purple-400/50 bg-[#0c0b10]/92 px-3 py-1.5 text-center text-xs font-bold leading-relaxed text-white shadow-lg backdrop-blur-xs sm:text-sm"
-                        >
-                          {bubble.arabic}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))}
+                    {panel.bubbles.length > 0 && (
+                      <div
+                        aria-label={`ترجمة اللوحة ${panel.panelNumber}`}
+                        className="pointer-events-none absolute inset-0"
+                      >
+                        {panel.bubbles.map(
+                          (bubble: BubbleItem, bIdx: number) => (
+                            <div
+                              key={bIdx}
+                              style={{
+                                left: `${bubble.xPct}%`,
+                                top: `${bubble.yPct}%`,
+                                transform: "translate(-50%, -50%)",
+                              }}
+                              className="absolute max-w-[82%] rounded-xl border border-purple-400/50 bg-[#0c0b10]/92 px-3 py-1.5 text-center text-xs font-bold leading-relaxed text-white shadow-lg backdrop-blur-xs sm:text-sm"
+                            >
+                              {bubble.arabic}
+                            </div>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
 
             {showSummaryList && translatedText && (
