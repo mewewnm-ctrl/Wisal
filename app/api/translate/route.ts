@@ -94,6 +94,122 @@ async function getPage(url: URL): Promise<string> {
   throw new Error("عدد التحويلات أكبر من المسموح.");
 }
 
+function extractMangaDexChapterId(url: URL): string | null {
+  if (!url.hostname.endsWith("mangadex.org")) return null;
+  const match = url.pathname.match(/\/chapter\/([0-9a-fA-F-]{36})/);
+  return match ? match[1] : null;
+}
+
+async function findNextMangaDexChapterUrl(
+  mangaId: string,
+  currentChapterNum: string | null,
+  currentChapterId: string
+): Promise<string | null> {
+  if (!mangaId || !currentChapterNum) return null;
+
+  const parsedCurrent = parseFloat(currentChapterNum);
+  if (Number.isNaN(parsedCurrent)) return null;
+
+  try {
+    const feedUrl = new URL(`https://api.mangadex.org/manga/${mangaId}/feed`);
+    feedUrl.searchParams.set("limit", "100");
+    feedUrl.searchParams.set("order[chapter]", "asc");
+    feedUrl.searchParams.append("translatedLanguage[]", "en");
+
+    const res = await fetch(feedUrl, {
+      signal: AbortSignal.timeout(12000),
+      headers: { "User-Agent": "WisalReader/1.0" },
+    });
+
+    if (!res.ok) return null;
+
+    const json = await res.json();
+    const chapters: Array<{ id?: string; attributes?: { chapter?: string | null } }> =
+      Array.isArray(json?.data) ? json.data : [];
+
+    for (const ch of chapters) {
+      if (!ch?.id || ch.id === currentChapterId) continue;
+      const numStr = ch.attributes?.chapter;
+      if (!numStr) continue;
+      const num = parseFloat(numStr);
+      if (!Number.isNaN(num) && num > parsedCurrent) {
+        return `https://mangadex.org/chapter/${ch.id}`;
+      }
+    }
+  } catch {
+    // تجاهل عند تعذر جلب الفصل التالي
+  }
+
+  return null;
+}
+
+async function getMangaDexChapterData(chapterId: string): Promise<{
+  title: string;
+  imageUrls: string[];
+  nextChapterUrl: string | null;
+}> {
+  let title = "فصل MangaDex";
+  let mangaId: string | null = null;
+  let chapterNum: string | null = null;
+
+  try {
+    const metaRes = await fetch(
+      `https://api.mangadex.org/chapter/${chapterId}?includes[]=manga`,
+      {
+        signal: AbortSignal.timeout(12000),
+        headers: { "User-Agent": "WisalReader/1.0" },
+      }
+    );
+
+    if (metaRes.ok) {
+      const meta = await metaRes.json();
+      chapterNum = meta?.data?.attributes?.chapter ?? null;
+      const chTitle = meta?.data?.attributes?.title ?? null;
+      title = [chapterNum ? `الفصل ${chapterNum}` : "فصل", chTitle].filter(Boolean).join(" - ");
+
+      const rels: Array<{ id?: string; type?: string }> = Array.isArray(meta?.data?.relationships)
+        ? meta.data.relationships
+        : [];
+      const mangaRel = rels.find((r) => r.type === "manga");
+      if (mangaRel?.id) mangaId = mangaRel.id;
+    }
+  } catch {
+    // نكمل حتى لو لم يتوفر العنوان
+  }
+
+  const atHomeRes = await fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
+    signal: AbortSignal.timeout(15000),
+    headers: { "User-Agent": "WisalReader/1.0" },
+  });
+
+  if (!atHomeRes.ok) {
+    throw new Error("تعذر جلب صور الفصل من MangaDex.");
+  }
+
+  const atHome = await atHomeRes.json();
+  const baseUrl: string | undefined = atHome?.baseUrl;
+  const hash: string | undefined = atHome?.chapter?.hash;
+  const useDataSaver =
+    Array.isArray(atHome?.chapter?.dataSaver) && atHome.chapter.dataSaver.length > 0;
+  const files: string[] = useDataSaver
+    ? atHome.chapter.dataSaver
+    : Array.isArray(atHome?.chapter?.data)
+      ? atHome.chapter.data
+      : [];
+  const qualityFolder = useDataSaver ? "data-saver" : "data";
+
+  if (!baseUrl || !hash || !files.length) {
+    throw new Error("لم يتم العثور على صفحات صور لهذا الفصل في MangaDex.");
+  }
+
+  const imageUrls = files.slice(0, 8).map((file) => `${baseUrl}/${qualityFolder}/${hash}/${file}`);
+  const nextChapterUrl = mangaId
+    ? await findNextMangaDexChapterUrl(mangaId, chapterNum, chapterId)
+    : null;
+
+  return { title, imageUrls, nextChapterUrl };
+}
+
 function extractImageUrls($: cheerio.CheerioAPI, baseUrl: URL): string[] {
   const candidates: string[] = [];
   const seen = new Set<string>();
@@ -134,7 +250,7 @@ function extractImageUrls($: cheerio.CheerioAPI, baseUrl: URL): string[] {
     }
   });
 
-  return candidates.slice(0, 12);
+  return candidates.slice(0, 8);
 }
 
 async function fetchImageParts(imageUrls: string[], referer: string) {
@@ -146,7 +262,7 @@ async function fetchImageParts(imageUrls: string[], referer: string) {
       await checkHost(parsed.hostname);
 
       const res = await fetch(parsed, {
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(12000),
         headers: {
           "User-Agent":
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
@@ -198,51 +314,71 @@ export async function POST(request: Request) {
     }
 
     const url = new URL(rawUrl);
-    const html = await getPage(url);
-    const $ = cheerio.load(html);
+    const mangaDexId = extractMangaDexChapterId(url);
 
-    const title =
-      $("h1").first().text().trim() ||
-      $("title").text().trim() ||
-      "الفصل";
-
-    const imageUrls = extractImageUrls($, url);
-
-    $("script, style, noscript, iframe, nav, footer, header, form").remove();
-
-    const selectors = [
-      ".reading-content",
-      ".chapter-content",
-      ".chapter-body",
-      ".entry-content",
-      "#chapter-content",
-      ".reader-area",
-      "article",
-      "main",
-    ];
-
+    let title = "الفصل";
+    let hasEnoughText = false;
     let source = "";
+    let nextChapterUrl: string | null = null;
+    let imageParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
 
-    for (const selector of selectors) {
-      const text = $(selector).first().text().replace(/\s+/g, " ").trim();
-      if (text.length > source.length) source = text;
-    }
+    if (mangaDexId) {
+      const md = await getMangaDexChapterData(mangaDexId);
+      title = md.title;
+      nextChapterUrl = md.nextChapterUrl;
+      imageParts = await fetchImageParts(md.imageUrls, "https://mangadex.org/");
 
-    if (source.length < 80) {
-      source = $("body").text().replace(/\s+/g, " ").trim();
-    }
+      if (imageParts.length === 0) {
+        return NextResponse.json(
+          { error: "تعذر تحميل صور هذا الفصل من MangaDex حاليًا." },
+          { status: 422 }
+        );
+      }
+    } else {
+      const html = await getPage(url);
+      const $ = cheerio.load(html);
 
-    const hasEnoughText = source.length >= 80;
-    const imageParts = !hasEnoughText ? await fetchImageParts(imageUrls, url.href) : [];
+      title =
+        $("h1").first().text().trim() ||
+        $("title").text().trim() ||
+        "الفصل";
 
-    if (!hasEnoughText && imageParts.length === 0) {
-      return NextResponse.json(
-        {
-          error:
-            "لم أتمكن من قراءة نص الفصل أو صوره مباشرة من هذا الرابط (قد يكون محميًا أو يعتمد على تحميل خارجي).",
-        },
-        { status: 422 }
-      );
+      const imageUrls = extractImageUrls($, url);
+
+      $("script, style, noscript, iframe, nav, footer, header, form").remove();
+
+      const selectors = [
+        ".reading-content",
+        ".chapter-content",
+        ".chapter-body",
+        ".entry-content",
+        "#chapter-content",
+        ".reader-area",
+        "article",
+        "main",
+      ];
+
+      for (const selector of selectors) {
+        const text = $(selector).first().text().replace(/\s+/g, " ").trim();
+        if (text.length > source.length) source = text;
+      }
+
+      if (source.length < 80) {
+        source = $("body").text().replace(/\s+/g, " ").trim();
+      }
+
+      hasEnoughText = source.length >= 80;
+      imageParts = !hasEnoughText ? await fetchImageParts(imageUrls, url.href) : [];
+
+      if (!hasEnoughText && imageParts.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              "لم أتمكن من قراءة نص الفصل أو صوره مباشرة من هذا الرابط (قد يكون محميًا أو يعتمد على تحميل خارجي).",
+          },
+          { status: 422 }
+        );
+      }
     }
 
     const geminiParts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
@@ -302,7 +438,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "لم تصل نتيجة الترجمة." }, { status: 502 });
     }
 
-    return NextResponse.json({ title, translatedText });
+    return NextResponse.json({ title, translatedText, nextChapterUrl });
   } catch (error) {
     return NextResponse.json(
       {
