@@ -35,6 +35,12 @@ interface ChapterCacheEntry {
   updatedAt: number;
 }
 
+interface MangaDexChapterSource {
+  chapterId: string;
+  title: string;
+  imageUrls: string[];
+}
+
 const globalForWisal = globalThis as typeof globalThis & {
   __wisalChapterCache?: Map<string, ChapterCacheEntry>;
   __wisalAssistants?: AssistantKey[];
@@ -351,6 +357,105 @@ async function callMultiAssistantSmart(
   throw new Error(lastError);
 }
 
+function extractMangaDexChapterId(targetUrl: string): string | null {
+  try {
+    const parsed = new URL(targetUrl);
+    if (!/(^|\.)mangadex\.(org|com)$/i.test(parsed.hostname)) {
+      return null;
+    }
+    const match = parsed.pathname.match(
+      /\/chapter\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+    );
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchMangaDexChapter(
+  chapterId: string
+): Promise<MangaDexChapterSource | null> {
+  try {
+    const headers = {
+      "User-Agent": "WisalReader/1.0 (+https://railway.app)",
+      Accept: "application/json",
+    };
+
+    const [atHomeRes, metaRes] = await Promise.all([
+      fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
+        headers,
+        signal: AbortSignal.timeout(9000),
+      }),
+      fetch(`https://api.mangadex.org/chapter/${chapterId}`, {
+        headers,
+        signal: AbortSignal.timeout(7000),
+      }).catch(() => null),
+    ]);
+
+    if (!atHomeRes.ok) return null;
+
+    const atHomeData = (await atHomeRes.json().catch(() => null)) as {
+      baseUrl?: string;
+      chapter?: {
+        hash?: string;
+        data?: string[];
+        dataSaver?: string[];
+      };
+    } | null;
+
+    const baseUrl = atHomeData?.baseUrl;
+    const hash = atHomeData?.chapter?.hash;
+    const files =
+      Array.isArray(atHomeData?.chapter?.dataSaver) &&
+      atHomeData!.chapter!.dataSaver!.length > 0
+        ? atHomeData!.chapter!.dataSaver!
+        : Array.isArray(atHomeData?.chapter?.data)
+        ? atHomeData!.chapter!.data!
+        : [];
+
+    if (!baseUrl || !hash || files.length === 0) {
+      return null;
+    }
+
+    const useDataSaver =
+      Array.isArray(atHomeData?.chapter?.dataSaver) &&
+      atHomeData!.chapter!.dataSaver === files;
+    const qualityFolder = useDataSaver ? "data-saver" : "data";
+
+    const imageUrls = files
+      .slice(0, MAX_CHAPTER_PANELS)
+      .map(
+        (fileName) =>
+          `${baseUrl.replace(/\/+$/, "")}/${qualityFolder}/${hash}/${fileName}`
+      );
+
+    let title = `فصل MangaDex`;
+    if (metaRes && metaRes.ok) {
+      const metaJson = (await metaRes.json().catch(() => null)) as {
+        data?: {
+          attributes?: {
+            chapter?: string | null;
+            title?: string | null;
+          };
+        };
+      } | null;
+      const chapNum = metaJson?.data?.attributes?.chapter;
+      const chapTitle = metaJson?.data?.attributes?.title;
+      if (chapNum && chapTitle) {
+        title = `الفصل ${chapNum} — ${chapTitle}`;
+      } else if (chapNum) {
+        title = `الفصل ${chapNum}`;
+      } else if (chapTitle) {
+        title = chapTitle;
+      }
+    }
+
+    return { chapterId, title, imageUrls };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchViaFlareSolverr(
   targetUrl: string
 ): Promise<{ ok: boolean; html: string }> {
@@ -621,12 +726,16 @@ async function tryFetchImageBuffer(
   targetUrl: string
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
   const parsedTarget = new URL(targetUrl);
-  const referers = [
-    targetUrl,
-    `${parsedTarget.origin}/`,
-    "https://m.webtoons.com/",
-    "https://www.webtoons.com/",
-  ];
+  const isMangaDexImg = /mangadex/i.test(imgUrl);
+
+  const referers = isMangaDexImg
+    ? ["https://mangadex.org/", targetUrl]
+    : [
+        targetUrl,
+        `${parsedTarget.origin}/`,
+        "https://m.webtoons.com/",
+        "https://www.webtoons.com/",
+      ];
 
   for (const ref of referers) {
     try {
@@ -642,7 +751,7 @@ async function tryFetchImageBuffer(
           "Sec-Fetch-Site": "cross-site",
         },
         redirect: "follow",
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(7000),
       });
 
       if (!res.ok) continue;
@@ -752,20 +861,33 @@ async function translatePreparedPanelAccurate(
 async function prefetchChapterInBackground(targetUrl: string) {
   try {
     if (chapterCache.has(targetUrl)) return;
-    const pageRes = await fetchChapterSmart(targetUrl);
-    if (!pageRes.ok) return;
 
-    const $ = cheerio.load(pageRes.html);
-    const pageTitle =
-      $("meta[property='og:title']").attr("content")?.trim() ||
-      $("h1").first().text().trim() ||
-      $("title").text().trim() ||
-      "الفصل المترجم";
-    const nextChapterUrl = extractNextChapterLink(pageRes.html, targetUrl);
-    const allImageUrls = extractAllChapterImages(pageRes.html, targetUrl).slice(
-      0,
-      MAX_CHAPTER_PANELS
-    );
+    const mdChapterId = extractMangaDexChapterId(targetUrl);
+    let pageTitle = "الفصل المترجم";
+    let nextChapterUrl: string | null = null;
+    let allImageUrls: string[] = [];
+
+    if (mdChapterId) {
+      const md = await fetchMangaDexChapter(mdChapterId);
+      if (!md) return;
+      pageTitle = md.title;
+      allImageUrls = md.imageUrls;
+    } else {
+      const pageRes = await fetchChapterSmart(targetUrl);
+      if (!pageRes.ok) return;
+
+      const $ = cheerio.load(pageRes.html);
+      pageTitle =
+        $("meta[property='og:title']").attr("content")?.trim() ||
+        $("h1").first().text().trim() ||
+        $("title").text().trim() ||
+        "الفصل المترجم";
+      nextChapterUrl = extractNextChapterLink(pageRes.html, targetUrl);
+      allImageUrls = extractAllChapterImages(pageRes.html, targetUrl).slice(
+        0,
+        MAX_CHAPTER_PANELS
+      );
+    }
 
     const fetched = await Promise.all(
       allImageUrls.map((u) => tryFetchImageBuffer(u, targetUrl))
@@ -894,42 +1016,63 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    let html = "";
-    const pageRes = await fetchChapterSmart(targetUrl);
-    if (pageRes.ok) {
-      html = pageRes.html;
-    } else if (pageRes.status === 403 && process.env.FLARESOLVERR_URL) {
-      const solved = await fetchViaFlareSolverr(targetUrl);
-      if (solved.ok) {
-        html = solved.html;
+    let pageTitle = "الفصل المترجم";
+    let nextChapterUrl: string | null = null;
+    let allImageUrls: string[] = [];
+
+    const mdChapterId = extractMangaDexChapterId(targetUrl);
+
+    if (mdChapterId) {
+      const mdData = await fetchMangaDexChapter(mdChapterId);
+      if (!mdData || mdData.imageUrls.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              "تعذر جلب صفحات هذا الفصل من MangaDex؛ تأكدي أن الفصل متاح للعامة وأن الرابط صحيح.",
+          },
+          { status: 502 }
+        );
       }
+      pageTitle = mdData.title;
+      allImageUrls = mdData.imageUrls;
+    } else {
+      let html = "";
+      const pageRes = await fetchChapterSmart(targetUrl);
+      if (pageRes.ok) {
+        html = pageRes.html;
+      } else if (pageRes.status === 403 && process.env.FLARESOLVERR_URL) {
+        const solved = await fetchViaFlareSolverr(targetUrl);
+        if (solved.ok) {
+          html = solved.html;
+        }
+      }
+
+      if (!html) {
+        return NextResponse.json(
+          {
+            error:
+              pageRes.status === 403
+                ? "هذا الموقع محمي بجدار حماية يمنع الوصول الآلي من السيرفر (403)؛ جرّبي رابط فصل من موقع آخر لا يستخدم حماية Cloudflare أو اربطي FLARESOLVERR_URL."
+                : `تعذر فتح صفحة الفصل (${pageRes.status})`,
+          },
+          { status: pageRes.status === 403 ? 403 : 502 }
+        );
+      }
+
+      const $ = cheerio.load(html);
+      pageTitle =
+        $("meta[property='og:title']").attr("content")?.trim() ||
+        $("h1").first().text().trim() ||
+        $("title").text().trim() ||
+        "الفصل المترجم";
+
+      nextChapterUrl = extractNextChapterLink(html, targetUrl);
+      if (nextChapterUrl) {
+        void prefetchChapterInBackground(nextChapterUrl);
+      }
+
+      allImageUrls = extractAllChapterImages(html, targetUrl);
     }
-
-    if (!html) {
-      return NextResponse.json(
-        {
-          error:
-            pageRes.status === 403
-              ? "هذا الموقع محمي بجدار حماية يمنع الوصول الآلي من السيرفر (403)؛ جرّبي رابط فصل من موقع آخر لا يستخدم حماية Cloudflare أو اربطي FLARESOLVERR_URL."
-              : `تعذر فتح صفحة الفصل (${pageRes.status})`,
-        },
-        { status: pageRes.status === 403 ? 403 : 502 }
-      );
-    }
-
-    const $ = cheerio.load(html);
-    const pageTitle =
-      $("meta[property='og:title']").attr("content")?.trim() ||
-      $("h1").first().text().trim() ||
-      $("title").text().trim() ||
-      "الفصل المترجم";
-
-    const nextChapterUrl = extractNextChapterLink(html, targetUrl);
-    if (nextChapterUrl) {
-      void prefetchChapterInBackground(nextChapterUrl);
-    }
-
-    const allImageUrls = extractAllChapterImages(html, targetUrl);
 
     if (allImageUrls.length === 0) {
       return NextResponse.json(
