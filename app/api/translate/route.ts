@@ -9,10 +9,9 @@ const MODEL_NAME = "gemini-3.5-flash-lite";
 const MAX_CHAPTER_PANELS = 15;
 const BATCH_SIZE = 2;
 
-interface PanelCaption {
+interface BubbleItem {
   xPct: number;
   yPct: number;
-  boxBg: "light" | "dark";
   arabic: string;
 }
 
@@ -20,15 +19,7 @@ interface TranslatedPanel {
   panelNumber: number;
   image: string;
   captions: string[];
-}
-
-function escapeXml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+  bubbles: BubbleItem[];
 }
 
 function clampNumber(
@@ -39,210 +30,82 @@ function clampNumber(
 ): number {
   const num = typeof val === "number" ? val : Number(val);
   if (!Number.isFinite(num)) return fallback;
-  return Math.max(min, Math.min(max, num));
+  return Math.max(min, Math.min(max, Math.round(num)));
 }
 
-function wrapArabic(text: string, maxChars: number): string[] {
-  const words = text
-    .replace(/\*\*/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .split(" ")
-    .filter(Boolean);
-
-  const lines: string[] = [];
-  let current = "";
-
-  for (const w of words) {
-    const candidate = current ? `${current} ${w}` : w;
-    if (candidate.length <= maxChars) {
-      current = candidate;
-    } else {
-      if (current) lines.push(current);
-      if (w.length > maxChars) {
-        for (let i = 0; i < w.length; i += maxChars) {
-          lines.push(w.slice(i, i + maxChars));
-        }
-        current = "";
-      } else {
-        current = w;
-      }
-    }
-  }
-
-  if (current) lines.push(current);
-  return lines.slice(0, 6);
-}
-
-function parseCaptions(raw: string): PanelCaption[] {
-  const cleaned = raw
+function sanitizeArabicText(text: string): string {
+  return text
     .replace(/```json|```/gi, "")
     .replace(/\*\*/g, "")
+    .replace(/[{}\[\]"]/g, "")
+    .replace(/\b(xPct|yPct|boxBg|arabic|position)\s*:\s*[^,\n]+/gi, "")
+    .replace(/\s+/g, " ")
     .trim();
+}
+
+function parseBubbles(raw: string): BubbleItem[] {
+  const cleaned = raw.replace(/```json|```/gi, "").trim();
 
   try {
     const jsonMatch = cleaned.match(/\[[\s\S]*\]/);
-    const targetJson = jsonMatch ? jsonMatch[0] : cleaned;
-    const parsed: unknown = JSON.parse(targetJson);
+    if (jsonMatch) {
+      const parsed: unknown = JSON.parse(jsonMatch[0]);
+      if (Array.isArray(parsed)) {
+        const items = parsed
+          .map((item): BubbleItem | null => {
+            if (!item || typeof item !== "object") return null;
+            const obj = item as Record<string, unknown>;
 
-    if (Array.isArray(parsed)) {
-      return parsed
-        .map((item): PanelCaption => {
-          const obj =
-            item && typeof item === "object"
-              ? (item as Record<string, unknown>)
-              : {};
+            let defaultY = 50;
+            if (obj.position === "top") defaultY = 20;
+            else if (obj.position === "bottom") defaultY = 80;
 
-          let defaultY = 50;
-          if (obj.position === "top") defaultY = 18;
-          else if (obj.position === "bottom") defaultY = 80;
+            const xPct = clampNumber(obj.xPct ?? obj.x, 15, 85, 50);
+            const yPct = clampNumber(obj.yPct ?? obj.y, 12, 88, defaultY);
+            const rawArabic =
+              typeof obj.arabic === "string"
+                ? obj.arabic
+                : typeof obj.text === "string"
+                ? obj.text
+                : "";
 
-          const xPct = clampNumber(obj.xPct ?? obj.x, 15, 85, 50);
-          const yPct = clampNumber(obj.yPct ?? obj.y, 10, 90, defaultY);
-          const bg: "light" | "dark" =
-            obj.boxBg === "dark" ? "dark" : "light";
-          const arabic =
-            typeof obj.arabic === "string" ? obj.arabic.trim() : "";
+            const arabic = sanitizeArabicText(rawArabic);
+            if (
+              !arabic ||
+              /^(لا توجد نصوص|no text|none|null|\[\])$/i.test(arabic)
+            ) {
+              return null;
+            }
 
-          return { xPct, yPct, boxBg: bg, arabic };
-        })
-        .filter(
-          (x) =>
-            x.arabic.length > 0 &&
-            !/^(لا توجد نصوص|no text|none|null)$/i.test(x.arabic)
-        );
+            return { xPct, yPct, arabic };
+          })
+          .filter((x): x is BubbleItem => x !== null);
+
+        if (items.length > 0) {
+          return items;
+        }
+      }
     }
   } catch {
-    // fallback if JSON parsing fails
+    // في حال كان JSON مقطوعاً، ننظف النص يدوياً بدون إظهار أكواد أو أرقام إحداثيات
   }
 
-  if (!cleaned || /^(لا توجد نصوص|\[\]|no text|none)$/i.test(cleaned)) {
+  const fallbackCleaned = sanitizeArabicText(cleaned);
+  if (
+    !fallbackCleaned ||
+    /^(لا توجد نصوص|no text|none|null|\[\])$/i.test(fallbackCleaned) ||
+    /^[0-9.,:\s-]+$/.test(fallbackCleaned)
+  ) {
     return [];
   }
 
   return [
     {
       xPct: 50,
-      yPct: 82,
-      boxBg: "dark",
-      arabic: cleaned.slice(0, 220),
+      yPct: 80,
+      arabic: fallbackCleaned.slice(0, 240),
     },
   ];
-}
-
-async function renderOverlaysOnPanel(
-  imageBuffer: Buffer,
-  captions: PanelCaption[]
-): Promise<string> {
-  let pipeline = sharp(imageBuffer);
-  const initialMeta = await pipeline.metadata();
-
-  if (initialMeta.width && initialMeta.width > 900) {
-    pipeline = pipeline.resize({ width: 900, withoutEnlargement: true });
-  }
-
-  const resizedBuffer = await pipeline.toBuffer();
-  const image = sharp(resizedBuffer);
-  const meta = await image.metadata();
-  const width = meta.width || 800;
-  const height = meta.height || 1000;
-
-  if (captions.length === 0) {
-    const out = await image.jpeg({ quality: 82 }).toBuffer();
-    return `data:image/jpeg;base64,${out.toString("base64")}`;
-  }
-
-  const fontSize = Math.max(18, Math.min(28, Math.round(width / 28)));
-  const lineHeight = Math.round(fontSize * 1.45);
-  const boxWidth = Math.min(
-    Math.round(width * 0.86),
-    Math.max(220, Math.round(width * 0.68))
-  );
-  const maxChars = Math.max(
-    18,
-    Math.floor((boxWidth - 32) / (fontSize * 0.56))
-  );
-
-  const svgBlocks = captions
-    .map((cap, idx) => {
-      const lines = wrapArabic(cap.arabic, maxChars);
-      const padY = 14;
-      const boxHeight = Math.max(
-        lineHeight + padY * 2,
-        lines.length * lineHeight + padY * 2
-      );
-
-      const centerX = Math.round((cap.xPct / 100) * width);
-      const boxX = Math.max(
-        12,
-        Math.min(width - boxWidth - 12, Math.round(centerX - boxWidth / 2))
-      );
-
-      const centerY = Math.round((cap.yPct / 100) * height) + idx * 10;
-      const boxY = Math.max(
-        12,
-        Math.min(height - boxHeight - 12, Math.round(centerY - boxHeight / 2))
-      );
-
-      const isDark = cap.boxBg === "dark";
-      const fillRect = isDark
-        ? "rgba(15, 13, 22, 0.90)"
-        : "rgba(255, 255, 255, 0.94)";
-      const borderStroke = isDark
-        ? "rgba(192, 132, 252, 0.65)"
-        : "rgba(31, 41, 55, 0.35)";
-      const textColor = isDark ? "#ffffff" : "#111827";
-
-      const textCenterX = Math.round(boxX + boxWidth / 2);
-      const firstLineBaseline = Math.round(boxY + padY + fontSize * 0.82);
-
-      const tspans = lines
-        .map(
-          (line, lIdx) =>
-            `<tspan x="${textCenterX}" y="${
-              firstLineBaseline + lIdx * lineHeight
-            }">${escapeXml(line)}</tspan>`
-        )
-        .join("");
-
-      return `
-        <rect
-          x="${boxX}"
-          y="${boxY}"
-          width="${boxWidth}"
-          height="${boxHeight}"
-          rx="14"
-          ry="14"
-          fill="${fillRect}"
-          stroke="${borderStroke}"
-          stroke-width="1.5"
-        />
-        <text
-          x="${textCenterX}"
-          y="${firstLineBaseline}"
-          text-anchor="middle"
-          direction="rtl"
-          fill="${textColor}"
-          font-size="${fontSize}"
-          font-weight="700"
-          font-family="Noto Sans Arabic, Noto Naskh Arabic, DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
-        >
-          ${tspans}
-        </text>
-      `;
-    })
-    .join("");
-
-  const svgOverlay = Buffer.from(
-    `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">${svgBlocks}</svg>`
-  );
-
-  const composited = await image
-    .composite([{ input: svgOverlay, top: 0, left: 0 }])
-    .jpeg({ quality: 82 })
-    .toBuffer();
-
-  return `data:image/jpeg;base64,${composited.toString("base64")}`;
 }
 
 async function callGeminiWithRetry(
@@ -289,7 +152,9 @@ async function fetchChapterSmart(
   const parsed = new URL(targetUrl);
   const origin = parsed.origin;
   const parentPath = parsed.pathname.split("/").slice(0, -1).join("/") || "/";
-  const parentUrl = `${origin}${parentPath}${parentPath.endsWith("/") ? "" : "/"}`;
+  const parentUrl = `${origin}${parentPath}${
+    parentPath.endsWith("/") ? "" : "/"
+  }`;
 
   const profiles: Array<Record<string, string>> = [
     {
@@ -554,16 +419,9 @@ async function tryFetchImageBuffer(
   return null;
 }
 
-async function processSinglePanel(
-  imgUrl: string,
-  targetUrl: string,
-  panelNumber: number
-): Promise<TranslatedPanel | null> {
-  const fetched = await tryFetchImageBuffer(imgUrl, targetUrl);
-  if (!fetched) return null;
-
-  const { buffer: rawBuffer, mimeType } = fetched;
-
+async function prepareCleanPanelImage(
+  rawBuffer: Buffer
+): Promise<string | null> {
   let meta;
   try {
     meta = await sharp(rawBuffer).metadata();
@@ -575,6 +433,37 @@ async function processSinglePanel(
     return null;
   }
 
+  let pipeline = sharp(rawBuffer);
+  if (meta.width > 960) {
+    pipeline = pipeline.resize({ width: 960, withoutEnlargement: true });
+  }
+
+  const out = await pipeline.jpeg({ quality: 84 }).toBuffer();
+  return `data:image/jpeg;base64,${out.toString("base64")}`;
+}
+
+async function processSinglePanel(
+  imgUrl: string,
+  targetUrl: string,
+  panelNumber: number,
+  shouldTranslate: boolean
+): Promise<TranslatedPanel | null> {
+  const fetched = await tryFetchImageBuffer(imgUrl, targetUrl);
+  if (!fetched) return null;
+
+  const { buffer: rawBuffer, mimeType } = fetched;
+  const cleanImage = await prepareCleanPanelImage(rawBuffer);
+  if (!cleanImage) return null;
+
+  if (!shouldTranslate) {
+    return {
+      panelNumber,
+      image: cleanImage,
+      captions: [],
+      bubbles: [],
+    };
+  }
+
   const geminiRaw = await callGeminiWithRetry([
     {
       inlineData: {
@@ -583,40 +472,41 @@ async function processSinglePanel(
       },
     },
     {
-      text: `أنت مترجم مانهوا محترف. افحص هذه اللوحة بدقة واستخرج كل حوار أو نص إنجليزي ظاهر (داخل فقاعات الكلام أو مربعات السرد أو النصوص الواضحة) وترجمه إلى العربية الفصحى السلسة والطبيعية المناسبة لأجواء المانهوا، مع تحديد موقعه التقريبي كنسبة مئوية (من 0 إلى 100) من عرض الصورة (xPct) وارتفاعها (yPct).
+      text: `أنت مترجم مانهوا محترف. افحص هذه اللوحة بدقة واستخرج كل حوار أو كلام أو نص إنجليزي ظاهر (داخل فقاعات الكلام أو مربعات السرد أو النصوص الواضحة) وترجمه إلى العربية الفصحى السلسة والطبيعية المناسبة لأجواء المانهوا، مع تحديد موقعه التقريبي كنسبة مئوية (من 0 إلى 100) من عرض الصورة (xPct) وارتفاعها (yPct).
 أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
-[{"xPct":50,"yPct":25,"boxBg":"light" | "dark","arabic":"الترجمة العربية"}]
-استخدم "boxBg":"dark" إذا كانت خلفية الموضع فاتحة أو مشرقة، و"boxBg":"light" إذا كانت الخلفية داكنة.
+[{"xPct":50,"yPct":25,"arabic":"الترجمة العربية"}]
 إذا لم يكن هناك أي نص إنجليزي أو حوار في اللوحة، أرجع [].`,
     },
   ]);
 
-  const captions = parseCaptions(geminiRaw);
-  const renderedImage = await renderOverlaysOnPanel(rawBuffer, captions);
+  const bubbles = parseBubbles(geminiRaw);
 
   return {
     panelNumber,
-    image: renderedImage,
-    captions: captions.map((c) => c.arabic),
+    image: cleanImage,
+    captions: bubbles.map((b) => b.arabic),
+    bubbles,
   };
 }
 
 export async function POST(req: NextRequest) {
   try {
-    if (!GEMINI_API_KEY) {
-      return NextResponse.json(
-        { error: "مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم" },
-        { status: 500 }
-      );
-    }
-
     const body = await req.json();
     const targetUrl = typeof body?.url === "string" ? body.url.trim() : "";
+    const mode = body?.mode === "fetch" ? "fetch" : "broadcast";
+    const shouldTranslate = mode === "broadcast";
 
     if (!targetUrl) {
       return NextResponse.json(
         { error: "يرجى إدخال رابط الفصل أولاً" },
         { status: 400 }
+      );
+    }
+
+    if (shouldTranslate && !GEMINI_API_KEY) {
+      return NextResponse.json(
+        { error: "مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم" },
+        { status: 500 }
       );
     }
 
@@ -661,7 +551,7 @@ export async function POST(req: NextRequest) {
       const batch = candidateUrls.slice(i, i + BATCH_SIZE);
       const batchResults = await Promise.all(
         batch.map((imgUrl, idx) =>
-          processSinglePanel(imgUrl, targetUrl, i + idx + 1)
+          processSinglePanel(imgUrl, targetUrl, i + idx + 1, shouldTranslate)
         )
       );
 
@@ -671,8 +561,8 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      if (i + BATCH_SIZE < candidateUrls.length) {
-        await new Promise((r) => setTimeout(r, 800));
+      if (shouldTranslate && i + BATCH_SIZE < candidateUrls.length) {
+        await new Promise((r) => setTimeout(r, 900));
       }
     }
 
@@ -692,13 +582,15 @@ export async function POST(req: NextRequest) {
       panelNumber: index + 1,
     }));
 
-    const translationSummary = reindexedPanels
-      .map((p) =>
-        p.captions.length > 0
-          ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
-          : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
-      )
-      .join("\n\n");
+    const translationSummary = shouldTranslate
+      ? reindexedPanels
+          .map((p) =>
+            p.captions.length > 0
+              ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
+              : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
+          )
+          .join("\n\n")
+      : "";
 
     return NextResponse.json(
       {
