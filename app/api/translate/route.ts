@@ -4,10 +4,16 @@ import sharp from "sharp";
 
 export const maxDuration = 60;
 
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const MODEL_NAME = "gemini-3.5-flash-lite";
-const MAX_CHAPTER_PANELS = 12;
-const DELAY_BETWEEN_PANELS_MS = 4200;
+const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const MODEL_FALLBACK = "gemini-2.5-flash";
+const MAX_CHAPTER_PANELS = 14;
+
+interface AssistantKey {
+  id: string;
+  apiKey: string;
+  model: string;
+  cooldownUntil: number;
+}
 
 interface BubbleItem {
   xPct: number;
@@ -31,11 +37,70 @@ interface ChapterCacheEntry {
 
 const globalForWisal = globalThis as typeof globalThis & {
   __wisalChapterCache?: Map<string, ChapterCacheEntry>;
+  __wisalAssistants?: AssistantKey[];
+  __wisalRoundRobinIdx?: number;
 };
 
 const chapterCache =
   globalForWisal.__wisalChapterCache || new Map<string, ChapterCacheEntry>();
 globalForWisal.__wisalChapterCache = chapterCache;
+
+function getAssistantPool(): AssistantKey[] {
+  const rawList: string[] = [];
+
+  if (process.env.GEMINI_API_KEYS) {
+    for (const part of process.env.GEMINI_API_KEYS.split(",")) {
+      const k = part.trim();
+      if (k) rawList.push(k);
+    }
+  }
+
+  const singleVars = [
+    process.env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEY_2,
+    process.env.GEMINI_API_KEY_3,
+    process.env.GEMINI_API_KEY_4,
+  ];
+
+  for (const v of singleVars) {
+    if (v && v.trim()) {
+      rawList.push(v.trim());
+    }
+  }
+
+  const uniqueKeys = Array.from(new Set(rawList));
+
+  if (
+    globalForWisal.__wisalAssistants &&
+    globalForWisal.__wisalAssistants.length === uniqueKeys.length &&
+    globalForWisal.__wisalAssistants.every(
+      (a, idx) => a.apiKey === uniqueKeys[idx]
+    )
+  ) {
+    return globalForWisal.__wisalAssistants;
+  }
+
+  const built: AssistantKey[] = uniqueKeys.map((apiKey, idx) => ({
+    id: `assistant-${idx + 1}`,
+    apiKey,
+    model: idx % 2 === 1 ? MODEL_FALLBACK : MODEL_PRIMARY,
+    cooldownUntil: 0,
+  }));
+
+  globalForWisal.__wisalAssistants = built;
+  return built;
+}
+
+function pickNextAssistant(pool: AssistantKey[]): AssistantKey {
+  const now = Date.now();
+  const available = pool.filter((a) => a.cooldownUntil <= now);
+  const candidates = available.length > 0 ? available : pool;
+
+  const currentIdx = globalForWisal.__wisalRoundRobinIdx ?? 0;
+  const chosen = candidates[currentIdx % candidates.length];
+  globalForWisal.__wisalRoundRobinIdx = currentIdx + 1;
+  return chosen;
+}
 
 function clampNumber(
   val: unknown,
@@ -53,7 +118,7 @@ function sanitizeArabicText(text: string): string {
     .replace(/```json|```/gi, "")
     .replace(/\*\*/g, "")
     .replace(/[{}\[\]"]/g, "")
-    .replace(/\b(xPct|yPct|boxBg|arabic|position)\s*:\s*[^,\n]+/gi, "")
+    .replace(/\b(xPct|yPct|boxBg|arabic|position|text)\s*:\s*[^,\n]+/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -123,42 +188,82 @@ function parseBubbles(raw: string): BubbleItem[] {
   ];
 }
 
-async function callGeminiWithRetry(
-  parts: Array<Record<string, unknown>>,
-  retries = 1
-): Promise<string> {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${GEMINI_API_KEY}`;
+async function callGeminiOnAssistant(
+  assistant: AssistantKey,
+  parts: Array<Record<string, unknown>>
+): Promise<{ ok: boolean; status: number; text: string; errorMsg?: string }> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${assistant.model}:generateContent?key=${assistant.apiKey}`;
 
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts }],
-      }),
-    });
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts }],
+    }),
+  });
 
-    if (response.status === 429 || response.status >= 500) {
-      if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 2500 * (attempt + 1)));
-        continue;
-      }
-    }
+  const data = await response.json().catch(() => ({}));
 
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data?.error?.message || "فشل طلب الترجمة من Gemini");
-    }
-
-    return (
-      data?.candidates?.[0]?.content?.parts
-        ?.map((p: { text?: string }) => p?.text || "")
-        .join("\n")
-        .trim() || ""
-    );
+  if (!response.ok) {
+    return {
+      ok: false,
+      status: response.status,
+      text: "",
+      errorMsg:
+        data?.error?.message || `فشل طلب الترجمة (${response.status})`,
+    };
   }
 
-  return "";
+  const text =
+    data?.candidates?.[0]?.content?.parts
+      ?.map((p: { text?: string }) => p?.text || "")
+      .join("\n")
+      .trim() || "";
+
+  return { ok: true, status: response.status, text };
+}
+
+async function callMultiAssistantSmart(
+  pool: AssistantKey[],
+  parts: Array<Record<string, unknown>>
+): Promise<string> {
+  if (pool.length === 0) {
+    throw new Error("مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم");
+  }
+
+  const maxAttempts = Math.min(pool.length * 2, 5);
+  let lastError = "فشل طلب الترجمة من المساعد الذكي";
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const assistant = pickNextAssistant(pool);
+    const res = await callGeminiOnAssistant(assistant, parts);
+
+    if (res.ok) {
+      return res.text;
+    }
+
+    lastError = res.errorMsg || lastError;
+
+    if (res.status === 429) {
+      assistant.cooldownUntil = Date.now() + 14000;
+      if (pool.length === 1 && attempt + 1 < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 14000));
+      } else {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+      continue;
+    }
+
+    if (res.status >= 500) {
+      assistant.cooldownUntil = Date.now() + 5000;
+      await new Promise((r) => setTimeout(r, 1200));
+      continue;
+    }
+
+    throw new Error(lastError);
+  }
+
+  throw new Error(lastError);
 }
 
 async function fetchChapterSmart(
@@ -471,11 +576,12 @@ async function prepareCleanPanelImage(
 }
 
 async function translatePreparedPanel(
+  pool: AssistantKey[],
   displayImage: string,
   geminiBuffer: Buffer,
   panelNumber: number
 ): Promise<TranslatedPanel> {
-  const geminiRaw = await callGeminiWithRetry([
+  const geminiRaw = await callMultiAssistantSmart(pool, [
     {
       inlineData: {
         mimeType: "image/jpeg",
@@ -483,11 +589,11 @@ async function translatePreparedPanel(
       },
     },
     {
-      text: `أنت مترجم مانهوا فائق الدقة والسرعة.
+      text: `أنت مترجم مانهوا محترف وذكي جداً.
 النظام الإحداثي للوحة: (0,0) أعلى اليسار و (100,100) أسفل اليمين.
-استخرج كل فقاعة كلام أو نص إنجليزي ظاهر في اللوحة، وترجم كل فقاعة على حدة إلى العربية الطبيعية السلسة (دون دمج فقاعتين في عنصر واحد).
-ضع لكل فقاعة مركزها التقريبي بدقة (xPct و yPct) مباشرة على نفس الفقاعة في الصورة.
-أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
+استخرج كل فقاعة كلام أو نص إنجليزي ظاهر في اللوحة، وترجم كل فقاعة على حدة إلى العربية الطبيعية السلسة والمناسبة لأجواء المانهوا (دون دمج فقاعتين في عنصر واحد).
+حدد لكل فقاعة إحداثيات مركزها بدقة (xPct و yPct) مباشرة على نفس الفقاعة في الصورة.
+أرجع JSON فقط بدون أي شرح أو تنسيق:
 [{"xPct":50,"yPct":25,"arabic":"الترجمة العربية"}]
 إذا لم يكن هناك أي نص إنجليزي ظاهر في اللوحة، أرجع [].`,
     },
@@ -517,7 +623,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (mode === "broadcast" && !GEMINI_API_KEY) {
+    const pool = getAssistantPool();
+    if (mode === "broadcast" && pool.length === 0) {
       return NextResponse.json(
         { error: "مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم" },
         { status: 500 }
@@ -687,6 +794,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const paceMs = pool.length > 1 ? 1400 : 3800;
+
     if (streamMode) {
       const encoder = new TextEncoder();
       const readable = new ReadableStream({
@@ -708,6 +817,7 @@ export async function POST(req: NextRequest) {
             for (let i = 0; i < preparedPanels.length; i++) {
               const p = preparedPanels[i];
               const translated = await translatePreparedPanel(
+                pool,
                 p.displayImage,
                 p.geminiBuffer,
                 p.panelNumber
@@ -726,9 +836,7 @@ export async function POST(req: NextRequest) {
               );
 
               if (i + 1 < preparedPanels.length) {
-                await new Promise((r) =>
-                  setTimeout(r, DELAY_BETWEEN_PANELS_MS)
-                );
+                await new Promise((r) => setTimeout(r, paceMs));
               }
             }
 
@@ -786,6 +894,7 @@ export async function POST(req: NextRequest) {
     for (let i = 0; i < preparedPanels.length; i++) {
       const p = preparedPanels[i];
       const translated = await translatePreparedPanel(
+        pool,
         p.displayImage,
         p.geminiBuffer,
         p.panelNumber
@@ -793,7 +902,7 @@ export async function POST(req: NextRequest) {
       translatedPanels.push(translated);
 
       if (i + 1 < preparedPanels.length) {
-        await new Promise((r) => setTimeout(r, DELAY_BETWEEN_PANELS_MS));
+        await new Promise((r) => setTimeout(r, paceMs));
       }
     }
 
