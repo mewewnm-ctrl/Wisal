@@ -1,3 +1,369 @@
+import { NextRequest, NextResponse } from "next/server";
+import * as cheerio from "cheerio";
+import sharp from "sharp";
+
+export const maxDuration = 60;
+
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const MODEL_NAME = "gemini-3.5-flash-lite";
+const MAX_CHAPTER_PANELS = 18;
+const BATCH_SIZE = 3;
+
+interface PanelCaption {
+  position: "top" | "middle" | "bottom";
+  boxBg: "light" | "dark";
+  arabic: string;
+}
+
+interface TranslatedPanel {
+  panelNumber: number;
+  image: string;
+  captions: string[];
+}
+
+function escapeXml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function wrapArabic(text: string, maxChars: number): string[] {
+  const words = text.replace(/\*\*/g, "").trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let current = "";
+
+  for (const w of words) {
+    const next = current ? `${current} ${w}` : w;
+    if (next.length <= maxChars) {
+      current = next;
+    } else {
+      if (current) lines.push(current);
+      current = w;
+    }
+  }
+  if (current) lines.push(current);
+  return lines.slice(0, 6);
+}
+
+function parseCaptions(raw: string): PanelCaption[] {
+  const cleaned = raw
+    .replace(/```json|```/gi, "")
+    .replace(/\*\*/g, "")
+    .trim();
+
+  try {
+    const jsonMatch = cleaned.match(/\[[\s\S]*\]/);
+    const targetJson = jsonMatch ? jsonMatch[0] : cleaned;
+    const parsed: unknown = JSON.parse(targetJson);
+
+    if (Array.isArray(parsed)) {
+      return parsed
+        .map((item): PanelCaption => {
+          const obj =
+            item && typeof item === "object"
+              ? (item as Record<string, unknown>)
+              : {};
+          const pos: "top" | "middle" | "bottom" =
+            obj.position === "top" || obj.position === "bottom"
+              ? obj.position
+              : "middle";
+          const bg: "light" | "dark" =
+            obj.boxBg === "dark" ? "dark" : "light";
+          const arabic =
+            typeof obj.arabic === "string" ? obj.arabic.trim() : "";
+          return { position: pos, boxBg: bg, arabic };
+        })
+        .filter(
+          (x) =>
+            x.arabic.length > 0 &&
+            !/^(لا توجد نصوص|no text|none|null)$/i.test(x.arabic)
+        );
+    }
+  } catch {
+    // fallback إذا لم يرجع JSON سليم
+  }
+
+  if (!cleaned || /^(لا توجد نصوص|\[\]|no text|none)$/i.test(cleaned)) {
+    return [];
+  }
+
+  return [
+    {
+      position: "bottom",
+      boxBg: "dark",
+      arabic: cleaned.slice(0, 220),
+    },
+  ];
+}
+
+async function renderOverlaysOnPanel(
+  imageBuffer: Buffer,
+  captions: PanelCaption[]
+): Promise<string> {
+  let pipeline = sharp(imageBuffer);
+  const initialMeta = await pipeline.metadata();
+
+  if (initialMeta.width && initialMeta.width > 920) {
+    pipeline = pipeline.resize({ width: 920, withoutEnlargement: true });
+  }
+
+  const resizedBuffer = await pipeline.toBuffer();
+  const image = sharp(resizedBuffer);
+  const meta = await image.metadata();
+  const width = meta.width || 800;
+  const height = meta.height || 1000;
+
+  if (captions.length === 0) {
+    const out = await image.jpeg({ quality: 80 }).toBuffer();
+    return `data:image/jpeg;base64,${out.toString("base64")}`;
+  }
+
+  const fontSize = Math.max(17, Math.min(26, Math.round(width / 30)));
+  const lineHeight = Math.round(fontSize * 1.45);
+  const maxChars = Math.max(22, Math.floor((width * 0.74) / (fontSize * 0.6)));
+  const boxWidth = Math.round(width * 0.82);
+  const boxX = Math.round((width - boxWidth) / 2);
+
+  const svgBlocks = captions
+    .map((cap, idx) => {
+      const lines = wrapArabic(cap.arabic, maxChars);
+      const boxHeight = Math.max(
+        lineHeight + 18,
+        lines.length * lineHeight + 18
+      );
+
+      let baseY = Math.round(height * 0.45 - boxHeight / 2);
+      if (cap.position === "top") {
+        baseY = Math.round(height * 0.12);
+      } else if (cap.position === "bottom") {
+        baseY = Math.round(height * 0.75);
+      }
+
+      const boxY = Math.max(
+        10,
+        Math.min(height - boxHeight - 10, baseY + idx * 14)
+      );
+
+      const fillRect =
+        cap.boxBg === "dark"
+          ? "rgba(12, 11, 16, 0.82)"
+          : "rgba(255, 255, 255, 0.88)";
+      const borderStroke =
+        cap.boxBg === "dark"
+          ? "rgba(192, 132, 252, 0.5)"
+          : "rgba(17, 24, 39, 0.25)";
+      const textColor = cap.boxBg === "dark" ? "#ffffff" : "#111827";
+
+      const textX = boxX + boxWidth - 16;
+      const firstLineY = boxY + 14 + fontSize * 0.85;
+
+      const tspans = lines
+        .map(
+          (line, lIdx) =>
+            `<tspan x="${textX}" y="${firstLineY + lIdx * lineHeight}">${escapeXml(
+              line
+            )}</tspan>`
+        )
+        .join("");
+
+      return `
+        <rect
+          x="${boxX}"
+          y="${boxY}"
+          width="${boxWidth}"
+          height="${boxHeight}"
+          rx="14"
+          ry="14"
+          fill="${fillRect}"
+          stroke="${borderStroke}"
+          stroke-width="1.2"
+        />
+        <text
+          direction="rtl"
+          unicode-bidi="plaintext"
+          text-anchor="end"
+          fill="${textColor}"
+          font-size="${fontSize}"
+          font-weight="700"
+          font-family="Noto Sans Arabic, DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
+        >
+          ${tspans}
+        </text>
+      `;
+    })
+    .join("");
+
+  const svgOverlay = Buffer.from(
+    `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
+      ${svgBlocks}
+    </svg>`
+  );
+
+  const composited = await image
+    .composite([{ input: svgOverlay, top: 0, left: 0 }])
+    .jpeg({ quality: 80 })
+    .toBuffer();
+
+  return `data:image/jpeg;base64,${composited.toString("base64")}`;
+}
+
+async function callGeminiWithRetry(
+  parts: Array<Record<string, unknown>>,
+  retries = 2
+): Promise<string> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${GEMINI_API_KEY}`;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts }],
+      }),
+    });
+
+    if (response.status === 429 || response.status >= 500) {
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+        continue;
+      }
+    }
+
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data?.error?.message || "فشل طلب الترجمة من Gemini");
+    }
+
+    return (
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p: { text?: string }) => p?.text || "")
+        .join("\n")
+        .trim() || ""
+    );
+  }
+
+  return "";
+}
+
+async function fetchChapterSmart(
+  targetUrl: string
+): Promise<{ ok: boolean; status: number; html: string }> {
+  const parsed = new URL(targetUrl);
+  const origin = parsed.origin;
+  const parentPath = parsed.pathname.split("/").slice(0, -1).join("/") || "/";
+  const parentUrl = `${origin}${parentPath}${parentPath.endsWith("/") ? "" : "/"}`;
+
+  const profiles: Array<Record<string, string>> = [
+    {
+      "User-Agent":
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+      Accept:
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9,ar-SA;q=0.8,ar;q=0.7",
+      Referer: parentUrl,
+      "Sec-Fetch-Dest": "document",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Site": "same-origin",
+    },
+    {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+      Accept:
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      Referer: `${origin}/`,
+      "Upgrade-Insecure-Requests": "1",
+      "Sec-Fetch-Dest": "document",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Site": "cross-site",
+      "Sec-Fetch-User": "?1",
+    },
+    {
+      "User-Agent":
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36",
+      Accept:
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      Referer: "https://www.google.com/",
+    },
+  ];
+
+  let lastStatus = 502;
+
+  for (const headers of profiles) {
+    try {
+      const res = await fetch(targetUrl, {
+        headers,
+        redirect: "follow",
+        signal: AbortSignal.timeout(12000),
+      });
+      lastStatus = res.status;
+
+      if (res.ok) {
+        const html = await res.text();
+        const isChallengePage =
+          /just a moment|checking your browser|cf-browser-verification|attention required! \| cloudflare|enable javascript and cookies/i.test(
+            html
+          ) && html.length < 30000;
+
+        if (!isChallengePage) {
+          return { ok: true, status: res.status, html };
+        }
+        lastStatus = 403;
+      }
+    } catch {
+      // جرّب البروفايل التالي
+    }
+  }
+
+  return { ok: false, status: lastStatus, html: "" };
+}
+
+function extractNextChapterLink(html: string, baseUrl: string): string | null {
+  const $ = cheerio.load(html);
+
+  const relNext = $("a[rel='next'], link[rel='next']").attr("href");
+  if (relNext) {
+    try {
+      return new URL(relNext, baseUrl).toString();
+    } catch {
+      // تجاهل
+    }
+  }
+
+  let foundNext: string | null = null;
+  $("a").each((_, el) => {
+    if (foundNext) return;
+    const href = $(el).attr("href") || "";
+    const text = $(el).text().trim();
+    const cls = `${$(el).attr("class") || ""} ${$(el).attr("id") || ""} ${
+      $(el).attr("aria-label") || ""
+    }`;
+
+    if (
+      href &&
+      !href.startsWith("#") &&
+      !href.startsWith("javascript:") &&
+      (/\b(next|next_episode|next-chapter|btn-next|chap-next)\b/i.test(cls) ||
+        /^(next|next chapter|next episode|التالى|التالي)\b/i.test(text))
+    ) {
+      try {
+        const resolved = new URL(href, baseUrl).toString();
+        if (resolved !== baseUrl) {
+          foundNext = resolved;
+        }
+      } catch {
+        // تجاهل
+      }
+    }
+  });
+
+  return foundNext;
+}
+
 function extractAllChapterImages(html: string, baseUrl: string): string[] {
   const $ = cheerio.load(html);
   const found: string[] = [];
@@ -27,7 +393,6 @@ function extractAllChapterImages(html: string, baseUrl: string): string[] {
     }
   });
 
-  // قراءة محتوى السكربتات (مثل __NEXT_DATA__ أو JSON مضمّن)
   $("script").each((_, el) => {
     const scriptText = $(el).html() || "";
     if (!scriptText) return;
@@ -43,7 +408,6 @@ function extractAllChapterImages(html: string, baseUrl: string): string[] {
       ) || [];
     rawCandidates.push(...matchesWithExt);
 
-    // التقاط روابط صور محتملة داخل حقول images/pages/panels/url
     const fieldMatches =
       cleanScript.match(
         /"(?:url|src|image|img|path)"\s*:\s*"(https?:\/\/[^"]+)"/gi
@@ -104,4 +468,219 @@ function extractAllChapterImages(html: string, baseUrl: string): string[] {
   }
 
   return found;
+}
+
+async function tryFetchImageBuffer(
+  imgUrl: string,
+  targetUrl: string
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const parsedTarget = new URL(targetUrl);
+  const referers = [
+    targetUrl,
+    `${parsedTarget.origin}/`,
+    "https://m.webtoons.com/",
+    "https://www.webtoons.com/",
+  ];
+
+  for (const ref of referers) {
+    try {
+      const res = await fetch(imgUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+          Referer: ref,
+          "Sec-Fetch-Dest": "image",
+          "Sec-Fetch-Mode": "no-cors",
+          "Sec-Fetch-Site": "cross-site",
+        },
+        redirect: "follow",
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!res.ok) continue;
+
+      const contentType = res.headers.get("content-type") || "image/jpeg";
+      if (contentType.includes("text/html") || contentType.includes("svg")) {
+        continue;
+      }
+
+      const arr = await res.arrayBuffer();
+      const buf = Buffer.from(arr);
+      if (buf.length < 1500) continue;
+
+      return { buffer: buf, mimeType: contentType };
+    } catch {
+      // جرّب المرجع التالي
+    }
+  }
+
+  return null;
+}
+
+async function processSinglePanel(
+  imgUrl: string,
+  targetUrl: string,
+  panelNumber: number
+): Promise<TranslatedPanel | null> {
+  const fetched = await tryFetchImageBuffer(imgUrl, targetUrl);
+  if (!fetched) return null;
+
+  const { buffer: rawBuffer, mimeType } = fetched;
+
+  let meta;
+  try {
+    meta = await sharp(rawBuffer).metadata();
+  } catch {
+    return null;
+  }
+
+  if (!meta.width || !meta.height || meta.width < 180 || meta.height < 180) {
+    return null;
+  }
+
+  const geminiRaw = await callGeminiWithRetry([
+    {
+      inlineData: {
+        mimeType,
+        data: rawBuffer.toString("base64"),
+      },
+    },
+    {
+      text: `أنت مترجم مانهوا محترف. افحص هذه اللوحة بدقة واستخرج كل حوار أو كلام أو نص إنجليزي ظاهر (داخل فقاعات الكلام أو مربعات السرد أو المؤثرات النصية المهمة) وترجمه إلى العربية الفصحى السلسة والطبيعية المناسبة لأجواء المانهوا.
+أرجع JSON فقط بدون أي شرح أو markdown بالشكل التالي:
+[{"position":"top" | "middle" | "bottom","boxBg":"light" | "dark","arabic":"الترجمة العربية"}]
+إذا لم يكن هناك أي نص إنجليزي أو حوار في اللوحة، أرجع [].`,
+    },
+  ]);
+
+  const captions = parseCaptions(geminiRaw);
+  const renderedImage = await renderOverlaysOnPanel(rawBuffer, captions);
+
+  return {
+    panelNumber,
+    image: renderedImage,
+    captions: captions.map((c) => c.arabic),
+  };
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    if (!GEMINI_API_KEY) {
+      return NextResponse.json(
+        { error: "مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم" },
+        { status: 500 }
+      );
+    }
+
+    const body = await req.json();
+    const targetUrl = typeof body?.url === "string" ? body.url.trim() : "";
+
+    if (!targetUrl) {
+      return NextResponse.json(
+        { error: "يرجى إدخال رابط الفصل أولاً" },
+        { status: 400 }
+      );
+    }
+
+    const pageRes = await fetchChapterSmart(targetUrl);
+    if (!pageRes.ok) {
+      return NextResponse.json(
+        {
+          error:
+            pageRes.status === 403
+              ? "هذا الموقع محمي بجدار حماية يمنع الوصول الآلي من السيرفر (403)؛ جرّبي رابط فصل من موقع آخر لا يستخدم حماية Cloudflare."
+              : `تعذر فتح صفحة الفصل (${pageRes.status})`,
+        },
+        { status: pageRes.status === 403 ? 403 : 502 }
+      );
+    }
+
+    const html = pageRes.html;
+    const $ = cheerio.load(html);
+    const pageTitle =
+      $("meta[property='og:title']").attr("content")?.trim() ||
+      $("h1").first().text().trim() ||
+      $("title").text().trim() ||
+      "الفصل المترجم";
+
+    const nextChapterUrl = extractNextChapterLink(html, targetUrl);
+    const allImageUrls = extractAllChapterImages(html, targetUrl);
+
+    if (allImageUrls.length === 0) {
+      return NextResponse.json(
+        {
+          error:
+            "تم فتح الصفحة ولكن لم تظهر روابط لوحات الفصل في الكود؛ تأكدي أن الرابط هو رابط الفصل نفسه وليس صفحة المعلومات.",
+        },
+        { status: 404 }
+      );
+    }
+
+    const candidateUrls = allImageUrls.slice(0, MAX_CHAPTER_PANELS);
+    const panels: TranslatedPanel[] = [];
+
+    for (let i = 0; i < candidateUrls.length; i += BATCH_SIZE) {
+      const batch = candidateUrls.slice(i, i + BATCH_SIZE);
+      const batchResults = await Promise.all(
+        batch.map((imgUrl, idx) =>
+          processSinglePanel(imgUrl, targetUrl, i + idx + 1)
+        )
+      );
+
+      for (const item of batchResults) {
+        if (item) {
+          panels.push(item);
+        }
+      }
+
+      if (i + BATCH_SIZE < candidateUrls.length) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+
+    if (panels.length === 0) {
+      return NextResponse.json(
+        {
+          error:
+            "المصدر يحجب تحميل صور اللوحات مباشرة من الخادم؛ جرّبي رابط فصل من موقع مانهوا يتيح عرض الصور مباشرة.",
+        },
+        { status: 502 }
+      );
+    }
+
+    panels.sort((a, b) => a.panelNumber - b.panelNumber);
+    const reindexedPanels = panels.map((p, index) => ({
+      ...p,
+      panelNumber: index + 1,
+    }));
+
+    const translationSummary = reindexedPanels
+      .map((p) =>
+        p.captions.length > 0
+          ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
+          : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
+      )
+      .join("\n\n");
+
+    return NextResponse.json(
+      {
+        title: pageTitle,
+        nextChapterUrl,
+        translation: translationSummary,
+        images: reindexedPanels.map((p) => p.image),
+        panels: reindexedPanels,
+      },
+      { status: 200 }
+    );
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error ? err.message : "حدث خطأ غير متوقع أثناء الترجمة",
+      },
+      { status: 500 }
+    );
+  }
 }
