@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Languages,
   Link as LinkIcon,
@@ -10,6 +10,74 @@ import {
   Sparkles,
   Loader2,
 } from "lucide-react";
+
+interface Petal {
+  id: number;
+  left: number;
+  size: number;
+  duration: number;
+  delay: number;
+  drift: number;
+  rotate: number;
+  opacity: number;
+}
+
+function SakuraPetals() {
+  const [petals, setPetals] = useState<Petal[]>([]);
+
+  useEffect(() => {
+    const generated: Petal[] = Array.from({ length: 22 }, (_, i) => ({
+      id: i,
+      left: (i * 17 + 7) % 100,
+      size: 10 + (i % 4) * 4,
+      duration: 9 + (i % 6) * 2,
+      delay: -(i % 8) * 1.5,
+      drift: i % 2 === 0 ? 28 : -28,
+      rotate: (i * 45) % 360,
+      opacity: 0.25 + (i % 4) * 0.1,
+    }));
+    setPetals(generated);
+  }, []);
+
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+    >
+      <style>{`
+        @keyframes sakuraFall {
+          0% {
+            transform: translate3d(0px, -10%, 0px) rotate(0deg);
+          }
+          50% {
+            transform: translate3d(var(--drift), 50vh, 0px) rotate(180deg);
+          }
+          100% {
+            transform: translate3d(calc(var(--drift) * -0.5), 110vh, 0px) rotate(360deg);
+          }
+        }
+      `}</style>
+
+      {petals.map((petal) => (
+        <span
+          key={petal.id}
+          style={
+            {
+              left: `${petal.left}%`,
+              top: "-24px",
+              width: `${petal.size}px`,
+              height: `${Math.round(petal.size * 0.72)}px`,
+              opacity: petal.opacity,
+              animation: `sakuraFall ${petal.duration}s linear ${petal.delay}s infinite`,
+              ["--drift" as string]: `${petal.drift}px`,
+            } as React.CSSProperties
+          }
+          className="absolute block rounded-tl-full rounded-br-full rounded-tr-sm rounded-bl-sm bg-gradient-to-br from-pink-200 via-pink-300 to-rose-300 shadow-[0_0_8px_rgba(244,114,182,0.25)]"
+        />
+      ))}
+    </div>
+  );
+}
 
 function guessNextChapterUrl(currentUrl: string): string | null {
   try {
@@ -148,20 +216,22 @@ export default function Home() {
       setImages([]);
       setChapter("");
       setError("ضعي رابط الفصل التالي للمتابعة");
-      window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+      window.scrollTo({ top: 0, behavior: "auto" });
       return;
     }
 
-    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+    window.scrollTo({ top: 0, behavior: "auto" });
     await translateChapter(candidateNext);
   }
 
   return (
     <main
       dir="rtl"
-      className="min-h-screen bg-[#0c0b10] text-white"
+      className="relative min-h-screen bg-[#0c0b10] text-white"
     >
-      <header className="border-b border-white/10 px-6 py-5">
+      <SakuraPetals />
+
+      <header className="relative z-10 border-b border-white/10 px-6 py-5">
         <div className="mx-auto flex max-w-5xl items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="rounded-xl bg-purple-600 p-2.5">
@@ -183,7 +253,7 @@ export default function Home() {
         </div>
       </header>
 
-      <section className="mx-auto max-w-3xl px-5 pb-20 pt-24">
+      <section className="relative z-10 mx-auto max-w-3xl px-5 pb-20 pt-24">
         <div className="mb-10 text-center">
           <div className="mb-6 inline-flex rounded-full border border-purple-500/30 bg-purple-500/10 px-4 py-2 text-sm text-purple-300">
             <Sparkles size={16} className="ml-2" />
@@ -204,7 +274,7 @@ export default function Home() {
           </p>
         </div>
 
-        <div className="rounded-3xl border border-white/10 bg-[#17151e] p-5 shadow-2xl md:p-8">
+        <div className="rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 shadow-2xl md:p-8">
           <label className="mb-3 block text-sm font-semibold text-gray-200">
             رابط الفصل
           </label>
@@ -250,7 +320,7 @@ export default function Home() {
         </div>
 
         {(images.length > 0 || translatedText) && (
-          <section className="mt-8 rounded-3xl border border-white/10 bg-[#17151e] p-5 md:p-8">
+          <section className="mt-8 rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 md:p-8">
             <div className="mb-6 flex items-center gap-3 border-b border-white/10 pb-5">
               <BookOpen className="text-purple-400" size={24} />
               <h3 className="text-xl font-bold">{chapter}</h3>
