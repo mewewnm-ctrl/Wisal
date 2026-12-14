@@ -1,322 +1,289 @@
 import { NextRequest, NextResponse } from "next/server";
+import * as cheerio from "cheerio";
+import sharp from "sharp";
 
-export const runtime = "nodejs";
-export const maxDuration = 60;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const MODEL_NAME = "gemini-3.5-flash-lite";
+const MAX_IMAGES = 3;
 
-type TranslateRequestBody = {
-  url?: string;
-  chapterUrl?: string;
-};
+function escapeXml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
 
-type GeminiInlinePart = {
-  inlineData: {
-    mimeType: string;
-    data: string;
-  };
-};
+function wrapArabicLines(text: string, maxCharsPerLine = 42): string[] {
+  const paragraphs = text
+    .replace(/\*\*/g, "")
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
 
-function extractChapterImages(html: string, baseUrl: string): string[] {
-  const unescaped = html
-    .replace(/\\u002F/gi, "/")
-    .replace(/\\\//g, "/")
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"');
+  const lines: string[] = [];
 
-  const candidates = new Set<string>();
+  for (const para of paragraphs) {
+    const words = para.split(/\s+/);
+    let current = "";
 
-  const pstaticMatches = unescaped.matchAll(
-    /https?:\/\/[^"'\s<>\\)]*pstatic\.net[^"'\s<>\\)]*/gi
-  );
-  for (const match of pstaticMatches) {
-    if (match[0]) {
-      candidates.add(match[0]);
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (candidate.length <= maxCharsPerLine) {
+        current = candidate;
+      } else {
+        if (current) lines.push(current);
+        current = word;
+      }
     }
+
+    if (current) lines.push(current);
   }
 
-  const attrMatches = unescaped.matchAll(
-    /(?:data-url|data-src|data-original|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']/gi
-  );
-  for (const match of attrMatches) {
-    if (match[1]) {
-      candidates.add(match[1]);
-    }
+  return lines.slice(0, 14);
+}
+
+async function renderArabicOnImage(
+  imageBuffer: Buffer,
+  arabicText: string
+): Promise<string> {
+  const image = sharp(imageBuffer);
+  const metadata = await image.metadata();
+  const width = metadata.width || 800;
+  const height = metadata.height || 1000;
+
+  const cleanText = arabicText.trim();
+  if (!cleanText || /لا توجد نصوص/i.test(cleanText)) {
+    const out = await image.jpeg({ quality: 82 }).toBuffer();
+    return `data:image/jpeg;base64,${out.toString("base64")}`;
   }
 
-  const chapterImages: string[] = [];
+  const maxChars = Math.max(26, Math.floor(width / 20));
+  const lines = wrapArabicLines(cleanText, maxChars);
+  const lineHeight = 34;
+  const paddingY = 24;
+  const boxHeight = lines.length * lineHeight + paddingY * 2;
+  const boxY = Math.max(0, height - boxHeight);
+  const startY = boxY + paddingY + 24;
+
+  const tspans = lines
+    .map(
+      (line, idx) =>
+        `<tspan x="${width - 28}" y="${startY + idx * lineHeight}">${escapeXml(
+          line
+        )}</tspan>`
+    )
+    .join("");
+
+  const svgOverlay = Buffer.from(
+    `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
+      <rect x="0" y="${boxY}" width="${width}" height="${boxHeight}" fill="rgba(12, 11, 16, 0.90)" />
+      <rect x="0" y="${boxY}" width="${width}" height="3" fill="#a855f7" />
+      <text
+        direction="rtl"
+        unicode-bidi="plaintext"
+        text-anchor="end"
+        fill="#ffffff"
+        font-size="23"
+        font-weight="600"
+        font-family="DejaVu Sans, Arial Unicode MS, Tahoma, sans-serif"
+      >
+        ${tspans}
+      </text>
+    </svg>`
+  );
+
+  const composited = await image
+    .composite([{ input: svgOverlay, top: 0, left: 0 }])
+    .jpeg({ quality: 82 })
+    .toBuffer();
+
+  return `data:image/jpeg;base64,${composited.toString("base64")}`;
+}
+
+async function callGeminiWithRetry(
+  parts: Array<Record<string, unknown>>,
+  retries = 2
+): Promise<string> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${GEMINI_API_KEY}`;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts }],
+      }),
+    });
+
+    if (response.status === 429 || response.status >= 500) {
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        continue;
+      }
+    }
+
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data?.error?.message || "فشل طلب Gemini");
+    }
+
+    const text =
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p: { text?: string }) => p?.text || "")
+        .join("\n")
+        .trim() || "";
+
+    return text;
+  }
+
+  return "";
+}
+
+function extractImageUrls(html: string, baseUrl: string): string[] {
+  const $ = cheerio.load(html);
+  const found: string[] = [];
   const seen = new Set<string>();
 
-  for (const raw of candidates) {
-    const cleaned = raw.trim().replace(/[),;]+$/, "");
+  const candidates = [
+    ...$("img")
+      .map((_, el) => $(el).attr("data-url") || $(el).attr("src") || "")
+      .get(),
+  ];
+
+  const regexMatches = html.match(/https?:\/\/[^"'\\\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>]*)?/gi) || [];
+
+  for (const raw of [...candidates, ...regexMatches]) {
+    const cleaned = raw.replace(/&amp;/g, "&").trim();
+    if (!cleaned) continue;
+
     try {
       const resolved = new URL(cleaned, baseUrl).toString();
-      const lower = resolved.toLowerCase();
-
-      const isJunk =
-        lower.includes("profile") ||
-        lower.includes("icon") ||
-        lower.includes("logo") ||
-        lower.includes("badge") ||
-        lower.includes("sns") ||
-        lower.includes("banner") ||
-        lower.includes("thumb") ||
-        lower.includes("stair") ||
-        lower.includes("blank");
-
-      const looksLikePanel =
-        lower.includes("webtoon-phinf.pstatic.net") ||
-        lower.includes("pstatic.net");
-
-      if (looksLikePanel && !isJunk && !seen.has(resolved)) {
-        seen.add(resolved);
-        chapterImages.push(resolved);
+      if (seen.has(resolved)) continue;
+      if (/logo|icon|avatar|badge|banner|pixel|tracker|sprite/i.test(resolved)) {
+        continue;
       }
+      seen.add(resolved);
+      found.push(resolved);
     } catch {
       // تجاهل الروابط غير الصالحة
     }
   }
 
-  return chapterImages.slice(0, 6);
-}
-
-async function fetchImagePart(
-  imageUrl: string,
-  refererUrl: string
-): Promise<GeminiInlinePart | null> {
-  try {
-    const response = await fetch(imageUrl, {
-      headers: {
-        Referer: refererUrl,
-        "User-Agent":
-          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-      },
-      cache: "no-store",
-    });
-
-    if (!response.ok) {
-      return null;
-    }
-
-    const headerType = response.headers.get("content-type") || "image/jpeg";
-    const mimeType = headerType.split(";")[0].trim() || "image/jpeg";
-
-    if (!mimeType.startsWith("image/")) {
-      return null;
-    }
-
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength === 0 || buffer.byteLength > 8 * 1024 * 1024) {
-      return null;
-    }
-
-    return {
-      inlineData: {
-        mimeType,
-        data: buffer.toString("base64"),
-      },
-    };
-  } catch {
-    return null;
-  }
+  return found;
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey) {
+    if (!GEMINI_API_KEY) {
       return NextResponse.json(
-        {
-          error:
-            "تعذرت الترجمة. تحققي من مفتاح Gemini (المتغير GEMINI_API_KEY غير مضبوط).",
-        },
+        { error: "مفتاح GEMINI_API_KEY غير مضبوط في الإعدادات" },
+        { status: 500 }
+      );
+    }
+
+    const body = await req.json();
+    const targetUrl = typeof body?.url === "string" ? body.url.trim() : "";
+
+    if (!targetUrl) {
+      return NextResponse.json(
+        { error: "يرجى إدخال رابط الفصل" },
         { status: 400 }
       );
     }
 
-    let body: TranslateRequestBody;
-    try {
-      body = (await req.json()) as TranslateRequestBody;
-    } catch {
-      return NextResponse.json(
-        { error: "تعذر قراءة بيانات الطلب المرسلة." },
-        { status: 400 }
-      );
-    }
-
-    const rawChapterUrl = (body.url ?? body.chapterUrl ?? "").trim();
-    if (!rawChapterUrl) {
-      return NextResponse.json(
-        { error: "يرجى إدخال رابط الفصل أولاً." },
-        { status: 400 }
-      );
-    }
-
-    let chapterUrl: URL;
-    try {
-      chapterUrl = new URL(rawChapterUrl);
-      if (chapterUrl.protocol !== "http:" && chapterUrl.protocol !== "https:") {
-        return NextResponse.json(
-          { error: "يجب أن يبدأ رابط الفصل بـ http:// أو https://." },
-          { status: 400 }
-        );
-      }
-    } catch {
-      return NextResponse.json(
-        { error: "رابط الفصل غير صالح." },
-        { status: 400 }
-      );
-    }
-
-    const pageResponse = await fetch(chapterUrl.toString(), {
+    const pageRes = await fetch(targetUrl, {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-        "Accept-Language": "en-US,en;q=0.9",
+        Referer: "https://www.webtoons.com/",
       },
-      cache: "no-store",
     });
 
-    if (!pageResponse.ok) {
+    if (!pageRes.ok) {
       return NextResponse.json(
-        {
-          error: `تعذر فتح صفحة الفصل (رمز الحالة ${pageResponse.status}).`,
-        },
+        { error: `تعذر الوصول لصفحة الفصل (${pageRes.status})` },
         { status: 502 }
       );
     }
 
-    const html = await pageResponse.text();
-    const imageUrls = extractChapterImages(html, chapterUrl.toString());
+    const html = await pageRes.text();
+    const $ = cheerio.load(html);
+    const pageTitle =
+      $("meta[property='og:title']").attr("content")?.trim() ||
+      $("title").text().trim() ||
+      "الفصل المترجم";
+
+    const imageUrls = extractImageUrls(html, targetUrl).slice(0, MAX_IMAGES);
 
     if (imageUrls.length === 0) {
       return NextResponse.json(
-        {
-          error:
-            "لم يتم العثور على صور للفصل في هذا الرابط. قد تكون صور الفصل محمّلة برمجيًا بعد فتح الصفحة.",
-        },
+        { error: "لم يتم العثور على صور داخل رابط الفصل" },
         { status: 404 }
       );
     }
 
-    const loadedParts = await Promise.all(
-      imageUrls
-        .slice(0, 4)
-        .map((imgUrl) => fetchImagePart(imgUrl, chapterUrl.toString()))
-    );
-    const imageParts = loadedParts.filter(
-      (part): part is GeminiInlinePart => part !== null
-    );
+    const renderedImages: string[] = [];
+    const summaryParts: string[] = [];
 
-    if (imageParts.length === 0) {
-      return NextResponse.json(
-        { error: "تم العثور على روابط الصور لكن تعذر تحميلها من المصدر." },
-        { status: 502 }
-      );
-    }
-
-    const prompt =
-      "استخرج جميع الحوارات والنصوص الإنجليزية الظاهرة في صور المانهوا وترجمها إلى اللغة العربية بأسلوب واضح وسلس، واذكر رقم كل صورة متبوعًا بترجمتها.";
-
-    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(
-      apiKey
-    )}`;
-
-    const payloadBody = JSON.stringify({
-      contents: [
-        {
-          parts: [{ text: prompt }, ...imageParts],
-        },
-      ],
-    });
-
-    let geminiResponse: Response | null = null;
-    let geminiPayload: any = null;
-
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      geminiResponse = await fetch(geminiUrl, {
-        method: "POST",
+    for (let i = 0; i < imageUrls.length; i++) {
+      const imgUrl = imageUrls[i];
+      const imgRes = await fetch(imgUrl, {
         headers: {
-          "Content-Type": "application/json",
+          "User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+          Referer: targetUrl,
         },
-        body: payloadBody,
-        cache: "no-store",
       });
 
-      geminiPayload = await geminiResponse.json().catch(() => null);
+      if (!imgRes.ok) continue;
 
-      if (
-        (geminiResponse.status !== 503 && geminiResponse.status !== 429) ||
-        attempt === 3
-      ) {
-        break;
-      }
+      const arrayBuffer = await imgRes.arrayBuffer();
+      const rawBuffer = Buffer.from(arrayBuffer);
+      const mimeType = imgRes.headers.get("content-type") || "image/jpeg";
 
-      await new Promise((resolve) => setTimeout(resolve, 1200 * attempt));
-    }
-
-    if (!geminiResponse || !geminiResponse.ok) {
-      const statusCode = geminiResponse?.status ?? 502;
-      const apiErrorMessage: string =
-        typeof geminiPayload?.error?.message === "string"
-          ? geminiPayload.error.message
-          : "رفضت خدمة Gemini الطلب.";
-
-      if (statusCode === 401 || statusCode === 403) {
-        return NextResponse.json(
-          {
-            error: `تعذرت الترجمة. تحققي من مفتاح Gemini (${apiErrorMessage}).`,
-          },
-          { status: 401 }
-        );
-      }
-
-      if (statusCode === 429) {
-        return NextResponse.json(
-          {
-            error:
-              "تم تجاوز حد الاستخدام المسموح لمفتاح Gemini مؤقتًا. حاولي مرة أخرى بعد قليل.",
-          },
-          { status: 429 }
-        );
-      }
-
-      return NextResponse.json(
+      const translatedPanelText = await callGeminiWithRetry([
         {
-          error: `خطأ من خدمة Gemini (${statusCode}): ${apiErrorMessage}`,
+          inlineData: {
+            mimeType,
+            data: rawBuffer.toString("base64"),
+          },
         },
-        { status: 502 }
-      );
+        {
+          text: "استخرج كل النصوص والحوارات الإنجليزية الموجودة في هذه اللوحة من المانهوا وترجمها إلى العربية بأسلوب طبيعي ومختصر مناسب لفقاعات الحوار. إذا لم يوجد نص في اللوحة اكتب: لا توجد نصوص ظاهرة. لا تضف مقدمات أو شروحات.",
+        },
+      ]);
+
+      const finalPanelText =
+        translatedPanelText.replace(/\*\*/g, "").trim() || "لا توجد نصوص ظاهرة";
+
+      summaryParts.push(`اللوحة ${i + 1}:\n${finalPanelText}`);
+
+      const renderedDataUrl = await renderArabicOnImage(rawBuffer, finalPanelText);
+      renderedImages.push(renderedDataUrl);
     }
 
-    const parts = geminiPayload?.candidates?.[0]?.content?.parts;
-    const translatedText = Array.isArray(parts)
-      ? parts
-          .map((p: { text?: unknown }) =>
-            typeof p?.text === "string" ? p.text : ""
-          )
-          .join("\n")
-          .trim()
-      : "";
-
-    if (!translatedText) {
+    if (renderedImages.length === 0) {
       return NextResponse.json(
-        { error: "لم يُعد Gemini نصًا مترجمًا لهذا الفصل." },
+        { error: "تعذر تحميل أو معالجة صور الفصل" },
         { status: 502 }
       );
     }
 
     return NextResponse.json(
       {
-        translation: translatedText,
-        imagesCount: imageParts.length,
+        title: pageTitle,
+        translation: summaryParts.join("\n\n"),
+        images: renderedImages,
       },
       { status: 200 }
     );
-  } catch (error) {
-    const details =
-      error instanceof Error ? error.message : "خطأ غير متوقع في الخادم.";
-    console.error("Error in POST /api/translate:", error);
+  } catch (err) {
     return NextResponse.json(
-      { error: `حدث خطأ داخلي في الخادم: ${details}` },
+      {
+        error: err instanceof Error ? err.message : "حدث خطأ أثناء معالجة الفصل",
+      },
       { status: 500 }
     );
   }
