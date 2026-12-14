@@ -130,21 +130,22 @@ function deOverlapBubbles(items: BubbleItem[]): BubbleItem[] {
   const placed: BubbleItem[] = [];
 
   for (const bubble of sorted) {
-    let adjustedY = clampNumber(bubble.yPct, 10, 90, 50);
-    let adjustedX = clampNumber(bubble.xPct, 16, 84, 50);
+    const adjustedY = clampNumber(bubble.yPct, 10, 90, 50);
+    let finalY = adjustedY;
+    const adjustedX = clampNumber(bubble.xPct, 16, 84, 50);
 
     for (const prev of placed) {
       const dx = Math.abs(adjustedX - prev.xPct);
-      const dy = Math.abs(adjustedY - prev.yPct);
+      const dy = Math.abs(finalY - prev.yPct);
 
       if (dx < 26 && dy < 11) {
-        adjustedY = clampNumber(prev.yPct + 12, 10, 90, adjustedY);
+        finalY = clampNumber(prev.yPct + 12, 10, 90, finalY);
       }
     }
 
     placed.push({
       xPct: adjustedX,
-      yPct: adjustedY,
+      yPct: finalY,
       arabic: bubble.arabic,
     });
   }
@@ -295,18 +296,18 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 5000;
+      assistant.cooldownUntil = Date.now() + 4000;
       if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 5000));
+        await new Promise((r) => setTimeout(r, 4000));
       } else {
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 100));
       }
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 2000;
-      await new Promise((r) => setTimeout(r, 350));
+      assistant.cooldownUntil = Date.now() + 1500;
+      await new Promise((r) => setTimeout(r, 250));
       continue;
     }
 
@@ -368,7 +369,7 @@ async function fetchChapterSmart(
       const res = await fetch(targetUrl, {
         headers,
         redirect: "follow",
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(10000),
       });
       lastStatus = res.status;
 
@@ -566,7 +567,7 @@ async function tryFetchImageBuffer(
           "Sec-Fetch-Site": "cross-site",
         },
         redirect: "follow",
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(8000),
       });
 
       if (!res.ok) continue;
@@ -605,10 +606,10 @@ async function prepareCleanPanelImage(
 
   const displayBuffer = await sharp(rawBuffer)
     .resize({
-      width: meta.width > 960 ? 960 : meta.width,
+      width: meta.width > 920 ? 920 : meta.width,
       withoutEnlargement: true,
     })
-    .jpeg({ quality: 84 })
+    .jpeg({ quality: 82 })
     .toBuffer();
 
   const geminiBuffer = await sharp(rawBuffer)
@@ -631,26 +632,39 @@ async function translatePreparedPanelAccurate(
   geminiBuffer: Buffer,
   panelNumber: number
 ): Promise<TranslatedPanel> {
-  const geminiRaw = await callMultiAssistantSmart(pool, [
-    {
-      inlineData: {
-        mimeType: "image/jpeg",
-        data: geminiBuffer.toString("base64"),
-      },
-    },
-    {
-      text: `أنت مترجم مانهوا محترف وخبير في صياغة الحوارات العربية الطبيعية.
-افحص هذه اللوحة من الأعلى إلى الأسفل بدقة:
-1. حدد كل فقاعة كلام أو مربع نص إنجليزي ظاهر فعلياً داخل الصورة.
-2. أعطِ لكل فقاعة مستقلة "box_2d": [ymin, xmin, ymax, xmax] على مقياس من 0 إلى 1000 يحيط بالفقاعة نفسها بدقة.
-3. اكتب "arabic" بترجمة عربية طبيعية وسلسة ومناسبة لأجواء المانهوا (تجنب الترجمة الحرفية الركيكة أو إبقاء نص إنجليزي أو فواصل غريبة).
-4. اجعل كل جملة واضحة ومختصرة لتناسب داخل الفقاعة.
+  const promptText = `أنت مترجم مانهوا محترف ودقيق جداً.
+افحص هذه اللوحة كاملة من أول سطر في الأعلى إلى آخر سطر في الأسفل (بما في ذلك أسفل الصورة):
+1. استخرج كل فقاعة كلام أو مربع نص أو عبارة إنجليزية ظاهرة فعلياً في الصورة ولا تترك أي فقاعة في الأسفل.
+2. أعطِ لكل فقاعة مستقلة "box_2d": [ymin, xmin, ymax, xmax] على مقياس من 0 إلى 1000 يحيط بالفقاعة نفسها.
+3. اكتب "arabic" بترجمة عربية طبيعية وسلسة ومناسبة لأجواء المانهوا (تجنب الترجمة الحرفية الركيكة أو بقايا الإنجليزية).
 
 أعد JSON فقط بدون أي شرح أو markdown:
 [{"box_2d":[120,250,240,750],"arabic":"الترجمة العربية السلسة"}]
-إذا لم يكن هناك نص إنجليزي ظاهر داخل اللوحة، أعد [].`,
-    },
-  ]);
+إذا لم يكن هناك نص إنجليزي ظاهر داخل اللوحة، أعد [].`;
+
+  let geminiRaw = "";
+  try {
+    geminiRaw = await callMultiAssistantSmart(pool, [
+      {
+        inlineData: {
+          mimeType: "image/jpeg",
+          data: geminiBuffer.toString("base64"),
+        },
+      },
+      { text: promptText },
+    ]);
+  } catch {
+    // محاولة ثانية سريعة إذا تعثر الطلب الأول
+    geminiRaw = await callMultiAssistantSmart(pool, [
+      {
+        inlineData: {
+          mimeType: "image/jpeg",
+          data: geminiBuffer.toString("base64"),
+        },
+      },
+      { text: promptText },
+    ]);
+  }
 
   const bubbles = parseBubblesFromBoxOrCoords(geminiRaw);
 
@@ -660,6 +674,51 @@ async function translatePreparedPanelAccurate(
     captions: bubbles.map((b) => b.arabic),
     bubbles,
   };
+}
+
+async function prefetchChapterInBackground(targetUrl: string) {
+  try {
+    if (chapterCache.has(targetUrl)) return;
+    const pageRes = await fetchChapterSmart(targetUrl);
+    if (!pageRes.ok) return;
+
+    const $ = cheerio.load(pageRes.html);
+    const pageTitle =
+      $("meta[property='og:title']").attr("content")?.trim() ||
+      $("h1").first().text().trim() ||
+      $("title").text().trim() ||
+      "الفصل المترجم";
+    const nextChapterUrl = extractNextChapterLink(pageRes.html, targetUrl);
+    const allImageUrls = extractAllChapterImages(pageRes.html, targetUrl).slice(
+      0,
+      MAX_CHAPTER_PANELS
+    );
+
+    const panels: TranslatedPanel[] = [];
+    for (const imgUrl of allImageUrls) {
+      const fetched = await tryFetchImageBuffer(imgUrl, targetUrl);
+      if (!fetched) continue;
+      const prepared = await prepareCleanPanelImage(fetched.buffer);
+      if (!prepared) continue;
+      panels.push({
+        panelNumber: panels.length + 1,
+        image: prepared.displayImage,
+        captions: [],
+        bubbles: [],
+      });
+    }
+
+    if (panels.length > 0 && !chapterCache.has(targetUrl)) {
+      chapterCache.set(targetUrl, {
+        title: pageTitle,
+        nextChapterUrl,
+        panels,
+        updatedAt: Date.now(),
+      });
+    }
+  } catch {
+    // تجاهل أخطاء التحضير المسبق في الخلفية
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -691,6 +750,10 @@ export async function POST(req: NextRequest) {
       cached.panels.length > 0 &&
       cached.panels.some((p) => p.bubbles.length > 0 || p.captions.length > 0)
     ) {
+      if (cached.nextChapterUrl) {
+        void prefetchChapterInBackground(cached.nextChapterUrl);
+      }
+
       const translationSummary = cached.panels
         .map((p) =>
           p.captions.length > 0
@@ -777,6 +840,10 @@ export async function POST(req: NextRequest) {
       "الفصل المترجم";
 
     const nextChapterUrl = extractNextChapterLink(html, targetUrl);
+    if (nextChapterUrl) {
+      void prefetchChapterInBackground(nextChapterUrl);
+    }
+
     const allImageUrls = extractAllChapterImages(html, targetUrl);
 
     if (allImageUrls.length === 0) {
@@ -790,19 +857,20 @@ export async function POST(req: NextRequest) {
     }
 
     const candidateUrls = allImageUrls.slice(0, MAX_CHAPTER_PANELS);
+    const fetchedBuffers = await Promise.all(
+      candidateUrls.map((u) => tryFetchImageBuffer(u, targetUrl))
+    );
+
     const preparedPanels: Array<{
       panelNumber: number;
       displayImage: string;
       geminiBuffer: Buffer;
     }> = [];
 
-    for (let i = 0; i < candidateUrls.length; i++) {
-      const fetched = await tryFetchImageBuffer(candidateUrls[i], targetUrl);
+    for (const fetched of fetchedBuffers) {
       if (!fetched) continue;
-
       const prepared = await prepareCleanPanelImage(fetched.buffer);
       if (!prepared) continue;
-
       preparedPanels.push({
         panelNumber: preparedPanels.length + 1,
         displayImage: prepared.displayImage,
@@ -847,11 +915,37 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const CONCURRENCY = Math.min(Math.max(pool.length, 1), 3);
+
     if (streamMode) {
       const encoder = new TextEncoder();
       const readable = new ReadableStream({
         async start(controller) {
-          const finalPanels: TranslatedPanel[] = [];
+          const resultsByIndex: Array<TranslatedPanel | null> = Array.from(
+            { length: preparedPanels.length },
+            () => null
+          );
+          let nextFlushIndex = 0;
+
+          const flushReadyPanels = () => {
+            while (
+              nextFlushIndex < resultsByIndex.length &&
+              resultsByIndex[nextFlushIndex] !== null
+            ) {
+              const ready = resultsByIndex[nextFlushIndex]!;
+              controller.enqueue(
+                encoder.encode(
+                  JSON.stringify({
+                    type: "panel",
+                    panel: ready,
+                    progress: nextFlushIndex + 1,
+                    total: preparedPanels.length,
+                  }) + "\n"
+                )
+              );
+              nextFlushIndex++;
+            }
+          };
 
           try {
             controller.enqueue(
@@ -865,28 +959,26 @@ export async function POST(req: NextRequest) {
               )
             );
 
-            for (let i = 0; i < preparedPanels.length; i++) {
-              const p = preparedPanels[i];
-              const translated = await translatePreparedPanelAccurate(
-                pool,
-                p.displayImage,
-                p.geminiBuffer,
-                p.panelNumber
+            for (let i = 0; i < preparedPanels.length; i += CONCURRENCY) {
+              const chunk = preparedPanels.slice(i, i + CONCURRENCY);
+              await Promise.all(
+                chunk.map(async (p, offset) => {
+                  const idx = i + offset;
+                  const translated = await translatePreparedPanelAccurate(
+                    pool,
+                    p.displayImage,
+                    p.geminiBuffer,
+                    p.panelNumber
+                  );
+                  resultsByIndex[idx] = translated;
+                })
               );
-              finalPanels.push(translated);
-
-              controller.enqueue(
-                encoder.encode(
-                  JSON.stringify({
-                    type: "panel",
-                    panel: translated,
-                    progress: i + 1,
-                    total: preparedPanels.length,
-                  }) + "\n"
-                )
-              );
+              flushReadyPanels();
             }
 
+            const finalPanels = resultsByIndex.filter(
+              (x): x is TranslatedPanel => x !== null
+            );
             const translationSummary = finalPanels
               .map((p) =>
                 p.captions.length > 0
@@ -938,15 +1030,19 @@ export async function POST(req: NextRequest) {
     }
 
     const translatedPanels: TranslatedPanel[] = [];
-    for (let i = 0; i < preparedPanels.length; i++) {
-      const p = preparedPanels[i];
-      const translated = await translatePreparedPanelAccurate(
-        pool,
-        p.displayImage,
-        p.geminiBuffer,
-        p.panelNumber
+    for (let i = 0; i < preparedPanels.length; i += CONCURRENCY) {
+      const chunk = preparedPanels.slice(i, i + CONCURRENCY);
+      const chunkResults = await Promise.all(
+        chunk.map((p) =>
+          translatePreparedPanelAccurate(
+            pool,
+            p.displayImage,
+            p.geminiBuffer,
+            p.panelNumber
+          )
+        )
       );
-      translatedPanels.push(translated);
+      translatedPanels.push(...chunkResults);
     }
 
     const translationSummary = translatedPanels
