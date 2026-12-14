@@ -48,17 +48,22 @@ function parseCaptions(raw: string): PanelCaption[] {
   try {
     const parsed = JSON.parse(cleaned);
     if (Array.isArray(parsed)) {
-      return parsed
-        .map((item) => {
-          const pos =
+      const items: PanelCaption[] = parsed
+        .map((item): PanelCaption => {
+          const pos: "top" | "middle" | "bottom" =
             item?.position === "top" || item?.position === "bottom"
               ? item.position
               : "middle";
-          const bg = item?.boxBg === "dark" ? "dark" : "light";
-          const arabic = typeof item?.arabic === "string" ? item.arabic.trim() : "";
+          const bg: "light" | "dark" =
+            item?.boxBg === "dark" ? "dark" : "light";
+          const arabic =
+            typeof item?.arabic === "string" ? item.arabic.trim() : "";
           return { position: pos, boxBg: bg, arabic };
         })
-        .filter((x) => x.arabic.length > 0 && !/^لا توجد نصوص/i.test(x.arabic));
+        .filter(
+          (x) => x.arabic.length > 0 && !/^لا توجد نصوص/i.test(x.arabic)
+        );
+      return items;
     }
   } catch {
     // fallback إذا لم يرجع JSON سليم
@@ -121,8 +126,7 @@ async function renderOverlaysOnPanel(
         cap.boxBg === "dark"
           ? "rgba(15, 14, 20, 0.92)"
           : "rgba(255, 255, 255, 0.95)";
-      const borderStroke =
-        cap.boxBg === "dark" ? "#a855f7" : "#111827";
+      const borderStroke = cap.boxBg === "dark" ? "#a855f7" : "#111827";
       const textColor = cap.boxBg === "dark" ? "#ffffff" : "#111827";
 
       const textX = boxX + boxWidth - 18;
