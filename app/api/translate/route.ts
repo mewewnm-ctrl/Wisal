@@ -23,6 +23,12 @@ const HEADER_PROFILES = [
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
   },
+  {
+    "User-Agent":
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+  },
 ];
 
 function privateIP(ip: string) {
@@ -88,7 +94,7 @@ async function fetchWithProfile(
 
     const response = await fetch(currentUrl, {
       redirect: "manual",
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(14000),
       headers: {
         ...headers,
         Referer: referer || `${currentUrl.origin}/`,
@@ -138,8 +144,8 @@ async function getPage(url: URL): Promise<string> {
 
   throw new Error(
     lastStatus
-      ? `الموقع حجب الطلب أو لم يسمح بفتح الفصل (${lastStatus}).`
-      : "الموقع لم يسمح بفتح الفصل."
+      ? `الموقع لم يسمح بفتح الفصل مباشرة (${lastStatus}).`
+      : "الموقع لم يسمح بفتح الفصل مباشرة."
   );
 }
 
@@ -195,6 +201,18 @@ async function findNextMangaDexChapterUrl(
   return null;
 }
 
+function guessNextUrlFromPattern(rawUrl: URL): string | null {
+  const href = rawUrl.toString();
+  const match = href.match(/^(.*?(?:chapter|chap|ep|episode)[-_/\s=]*)(\d+)([^0-9]*)$/i);
+  if (!match) return null;
+
+  const [, prefix, numStr, suffix] = match;
+  const nextNum = parseInt(numStr, 10) + 1;
+  if (Number.isNaN(nextNum)) return null;
+
+  return `${prefix}${nextNum}${suffix}`;
+}
+
 async function getMangaDexChapterData(chapterId: string): Promise<{
   title: string;
   imageUrls: string[];
@@ -232,6 +250,10 @@ async function getMangaDexChapterData(chapterId: string): Promise<{
     // نكمل حتى لو لم يتوفر العنوان
   }
 
+  const nextChapterUrl = mangaId
+    ? await findNextMangaDexChapterUrl(mangaId, chapterNum, chapterId)
+    : null;
+
   const atHomeRes = await fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
     signal: AbortSignal.timeout(15000),
     headers: {
@@ -241,7 +263,9 @@ async function getMangaDexChapterData(chapterId: string): Promise<{
   });
 
   if (!atHomeRes.ok) {
-    throw new Error(`تعذر جلب صور الفصل من MangaDex (${atHomeRes.status}).`);
+    throw new Error(
+      `تعذر جلب صور الفصل من MangaDex حاليًا (${atHomeRes.status}). قد يتطلب الفصل صلاحيات أو يكون مقيّدًا من السيرفر.`
+    );
   }
 
   const atHome = await atHomeRes.json();
@@ -261,9 +285,6 @@ async function getMangaDexChapterData(chapterId: string): Promise<{
   }
 
   const imageUrls = files.slice(0, 8).map((file) => `${baseUrl}/${qualityFolder}/${hash}/${file}`);
-  const nextChapterUrl = mangaId
-    ? await findNextMangaDexChapterUrl(mangaId, chapterNum, chapterId)
-    : null;
 
   return { title, imageUrls, nextChapterUrl };
 }
@@ -341,7 +362,7 @@ async function fetchImageParts(imageUrls: string[], referer: string) {
       await checkHost(parsed.hostname);
 
       const res = await fetch(parsed, {
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(11000),
         headers: {
           ...HEADER_PROFILES[0],
           Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
@@ -366,7 +387,7 @@ async function fetchImageParts(imageUrls: string[], referer: string) {
         },
       });
     } catch {
-      // تجاهل أي صورة تعذر تحميلها
+      // تجاهل أي صورة تعذر تحميلها لتجنب إسقاط الطلب بالكامل
     }
   }
 
@@ -397,13 +418,13 @@ export async function POST(request: Request) {
     let title = "الفصل";
     let hasEnoughText = false;
     let source = "";
-    let nextChapterUrl: string | null = null;
+    let nextChapterUrl: string | null = guessNextUrlFromPattern(url);
     let imageParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
 
     if (mangaDexId) {
       const md = await getMangaDexChapterData(mangaDexId);
       title = md.title;
-      nextChapterUrl = md.nextChapterUrl;
+      nextChapterUrl = md.nextChapterUrl || nextChapterUrl;
       imageParts = await fetchImageParts(md.imageUrls, "https://mangadex.org/");
 
       if (imageParts.length === 0) {
@@ -452,7 +473,7 @@ export async function POST(request: Request) {
         return NextResponse.json(
           {
             error:
-              "هذا الموقع محمي أو يحمّل محتواه بالكامل عبر جافاسكربت/متصفح، فلم يتمكن السيرفر من استخراج نص أو صور واضحة مباشرة.",
+              "هذا الموقع يعتمد على حماية أو تحميل ديناميكي للمحتوى لا يستجيب لطلبات السيرفر المباشرة.",
           },
           { status: 422 }
         );
@@ -485,7 +506,7 @@ export async function POST(request: Request) {
           systemInstruction: {
             parts: [
               {
-                text: "أنت مترجم مانهوا محترف. ترجم إلى عربية سلسة وواضحة ومناسبة للسياق القصصي، وحافظ على أسماء الشخصيات وضمائرها وترتيب الأحداث دون تلخيص أو حذف أو شرح إضافي.",
+                text: "أنت مترجم مانهوا ذكي ومساعد قراءة. ترجم إلى عربية سلسة وواضحة ومناسبة للسياق القصصي، وحافظ على أسماء الشخصيات وضمائرها واتساق المصطلحات وترتيب الأحداث دون تلخيص أو حذف أو شرح إضافي.",
               },
             ],
           },
@@ -534,8 +555,7 @@ export async function POST(request: Request) {
     if (candidate?.finishReason === "SAFETY") {
       return NextResponse.json(
         {
-          error:
-            "تعذر إخراج الترجمة بسبب قيود الأمان التلقائية على هذا المحتوى.",
+          error: "تعذر إخراج الترجمة بسبب قيود الأمان التلقائية على هذا المحتوى.",
         },
         { status: 422 }
       );
