@@ -5,7 +5,6 @@ import sharp from "sharp";
 export const maxDuration = 60;
 
 const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-const MODEL_FALLBACK = "gemini-2.5-flash";
 const MAX_CHAPTER_PANELS = 12;
 
 interface AssistantKey {
@@ -74,7 +73,7 @@ function getAssistantPool(): AssistantKey[] {
     globalForWisal.__wisalAssistants &&
     globalForWisal.__wisalAssistants.length === uniqueKeys.length &&
     globalForWisal.__wisalAssistants.every(
-      (a, idx) => a.apiKey === uniqueKeys[idx]
+      (a, idx) => a.apiKey === uniqueKeys[idx] && a.model === MODEL_PRIMARY
     )
   ) {
     return globalForWisal.__wisalAssistants;
@@ -83,7 +82,7 @@ function getAssistantPool(): AssistantKey[] {
   const built: AssistantKey[] = uniqueKeys.map((apiKey, idx) => ({
     id: `assistant-${idx + 1}`,
     apiKey,
-    model: idx % 2 === 1 ? MODEL_FALLBACK : MODEL_PRIMARY,
+    model: MODEL_PRIMARY,
     cooldownUntil: 0,
   }));
 
