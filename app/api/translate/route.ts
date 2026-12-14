@@ -16,54 +16,69 @@ type GeminiInlinePart = {
 };
 
 function extractChapterImages(html: string, baseUrl: string): string[] {
+  const unescaped = html
+    .replace(/\\u002F/gi, "/")
+    .replace(/\\\//g, "/")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"');
+
   const candidates = new Set<string>();
 
-  const attrPattern =
-    /(?:data-url|data-src|data-original|src)=["']([^"']*(?:pstatic\.net|webtoon)[^"']*\.(?:jpg|jpeg|png|webp)[^"']*)["']/gi;
-  for (const match of html.matchAll(attrPattern)) {
-    const raw = match[1];
-    if (raw) {
-      candidates.add(raw.replace(/\\u002F/g, "/").replace(/\\\//g, "/"));
+  // 1) التقاط روابط الصور المرتبطة بـ pstatic.net من أي مكان في الصفحة
+  const pstaticMatches = unescaped.matchAll(
+    /https?:\/\/[^"'\s<>\\)]*pstatic\.net[^"'\s<>\\)]*/gi
+  );
+  for (const match of pstaticMatches) {
+    if (match[0]) {
+      candidates.add(match[0]);
     }
   }
 
-  const urlPattern =
-    /https?:\/\/[^"'\s<>\\]*(?:pstatic\.net|webtoon)[^"'\s<>\\]*\.(?:jpg|jpeg|png|webp)[^"'\s<>\\]*/gi;
-  for (const match of html.matchAll(urlPattern)) {
-    const raw = match[0];
-    if (raw) {
-      candidates.add(raw.replace(/\\u002F/g, "/").replace(/\\\//g, "/"));
+  // 2) التقاط سمات الصور الشائعة في صفحات المانهوا
+  const attrMatches = unescaped.matchAll(
+    /(?:data-url|data-src|data-original|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']/gi
+  );
+  for (const match of attrMatches) {
+    if (match[1]) {
+      candidates.add(match[1]);
     }
   }
 
-  const results: string[] = [];
+  const chapterImages: string[] = [];
   const seen = new Set<string>();
 
-  for (const item of candidates) {
-    const cleaned = item.trim().replace(/&amp;/g, "&");
+  for (const raw of candidates) {
+    const cleaned = raw.trim().replace(/[),;]+$/, "");
     try {
-      const resolvedUrl = new URL(cleaned, baseUrl).toString();
-      const lower = resolvedUrl.toLowerCase();
+      const resolved = new URL(cleaned, baseUrl).toString();
+      const lower = resolved.toLowerCase();
 
-      const excluded =
-        lower.includes("thumb") ||
+      const isJunk =
         lower.includes("profile") ||
         lower.includes("icon") ||
         lower.includes("logo") ||
-        lower.includes("banner") ||
         lower.includes("badge") ||
-        lower.includes("ad_");
+        lower.includes("sns") ||
+        lower.includes("banner") ||
+        lower.includes("thumb") ||
+        lower.includes("stair") ||
+        lower.includes("blank");
 
-      if (!excluded && !seen.has(resolvedUrl)) {
-        seen.add(resolvedUrl);
-        results.push(resolvedUrl);
+      // تفضيل صور محتوى الفصول من pstatic.net
+      const looksLikePanel =
+        lower.includes("webtoon-phinf.pstatic.net") ||
+        lower.includes("pstatic.net");
+
+      if (looksLikePanel && !isJunk && !seen.has(resolved)) {
+        seen.add(resolved);
+        chapterImages.push(resolved);
       }
     } catch {
       // تجاهل الروابط غير الصالحة
     }
   }
 
-  return results.slice(0, 6);
+  return chapterImages.slice(0, 6);
 }
 
 async function fetchImagePart(
@@ -179,7 +194,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "لم يتم العثور على صور للفصل في هذا الرابط. تأكدي أنه رابط فصل مباشر وليس صفحة السلسلة الرئيسية.",
+            "لم يتم العثور على صور للفصل في هذا الرابط. قد تكون صور الفصل محمّلة برمجيًا بعد فتح الصفحة.",
         },
         { status: 404 }
       );
@@ -194,7 +209,7 @@ export async function POST(req: NextRequest) {
 
     if (imageParts.length === 0) {
       return NextResponse.json(
-        { error: "تعذر تحميل صور الفصل من المصدر." },
+        { error: "تم العثور على روابط الصور لكن تعذر تحميلها من المصدر." },
         { status: 502 }
       );
     }
