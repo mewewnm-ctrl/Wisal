@@ -380,7 +380,7 @@ function extractAllChapterImages(html: string, baseUrl: string): string[] {
       if (a) rawCandidates.push(a);
     }
 
-    const srcset = $(el).attr("srcset") \vert{}\vert{} $(el).attr("data-srcset");
+    const srcset = $(el).attr("srcset") || $(el).attr("data-srcset");
     if (srcset) {
       for (const part of srcset.split(",")) {
         const u = part.trim().split(/\s+/)[0];
