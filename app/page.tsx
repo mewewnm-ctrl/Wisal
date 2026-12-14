@@ -82,8 +82,19 @@ export default function Home() {
         throw new Error(data.error || "تعذرت ترجمة الفصل");
       }
 
+      const finalTranslation =
+        typeof data.translation === "string"
+          ? data.translation
+          : typeof data.translatedText === "string"
+          ? data.translatedText
+          : "";
+
+      if (!finalTranslation.trim()) {
+        throw new Error("تم استلام الرد ولكن لم يظهر نص الترجمة.");
+      }
+
       setChapter(data.title || "الفصل المترجم");
-      setTranslatedText(data.translatedText || "");
+      setTranslatedText(finalTranslation);
       setNextUrl(
         typeof data.nextChapterUrl === "string" && data.nextChapterUrl
           ? data.nextChapterUrl
