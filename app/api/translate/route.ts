@@ -6,6 +6,8 @@ export const maxDuration = 60;
 
 const MODEL_PRIMARY = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 const MAX_CHAPTER_PANELS = 12;
+const GEMINI_TIMEOUT_MS = 13000;
+const IMAGE_TIMEOUT_MS = 6500;
 
 interface AssistantKey {
   id: string;
@@ -280,7 +282,7 @@ async function callGeminiOnAssistant(
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
       }),
-      signal: AbortSignal.timeout(9500),
+      signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
     });
 
     const data = await response.json().catch(() => ({}));
@@ -322,7 +324,7 @@ async function callMultiAssistantSmart(
     throw new Error("مفتاح GEMINI_API_KEY غير مضبوط في إعدادات الخادم");
   }
 
-  const maxAttempts = Math.min(pool.length + 1, 5);
+  const maxAttempts = Math.min(pool.length * 2, 8);
   let lastError = "فشل طلب الترجمة من المساعد الذكي";
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -336,12 +338,14 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 1200;
+      assistant.cooldownUntil = Date.now() + 1500;
+      await new Promise((r) => setTimeout(r, 80));
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 600;
+      assistant.cooldownUntil = Date.now() + 800;
+      await new Promise((r) => setTimeout(r, 120));
       continue;
     }
 
@@ -378,7 +382,7 @@ async function fetchMangaDexChapter(
     const [atHomeRes, metaRes] = await Promise.all([
       fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
         headers,
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(7500),
       }),
       fetch(`https://api.mangadex.org/chapter/${chapterId}`, {
         headers,
@@ -527,7 +531,7 @@ async function fetchChapterSmart(
       const res = await fetch(targetUrl, {
         headers,
         redirect: "follow",
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(6500),
       });
       lastStatus = res.status;
 
@@ -717,7 +721,7 @@ async function tryFetchImageBuffer(
           Referer: ref,
         },
         redirect: "follow",
-        signal: AbortSignal.timeout(5500),
+        signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
       });
 
       if (!res.ok) continue;
@@ -764,10 +768,10 @@ async function prepareCleanPanelImage(
       .toBuffer(),
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 520 ? 520 : meta.width,
+        width: meta.width > 540 ? 540 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 60 })
+      .jpeg({ quality: 62 })
       .toBuffer(),
   ]);
 
@@ -783,7 +787,7 @@ async function translatePreparedPanelAccurate(
   geminiBuffer: Buffer,
   panelNumber: number
 ): Promise<TranslatedPanel> {
-  const promptText = `أنت مترجم مانهوا محترف. اقرأ كل نص أو فقاعة أو جملة إنجليزية في هذه اللوحة (بما فيها النصوص المكتوبة في أسفل اللوحة أو المقطوعة بين لوحتين) وترجمها إلى عربية طبيعية وسلسة وواضحة تليق بقراءة المانهوا، مع وضع "box_2d" بدقة على مركز النص أو الفقاعة نفسها:
+  const promptText = `أنت مترجم مانهوا محترف وذكي. اقرأ كل فقاعة حوار أو عبارة أو نص إنجليزي ظاهر في هذه اللوحة (بما فيها النصوص في أعلى أو وسط أو أسفل اللوحة أو المقطوعة بين لوحتين) وترجمها إلى عربية طبيعية ومفهومة وسلسة تناسب قراءة المانهوا، مع وضع "box_2d" بدقة على النص أو الفقاعة نفسها:
 أعد JSON فقط:
 [{"box_2d":[ymin,xmin,ymax,xmax],"arabic":"ترجمة عربية طبيعية وسلسة"}]
 إذا لا يوجد نص إنجليزي ظاهر أعد [].`;
@@ -824,6 +828,14 @@ function buildPanelsSummarySafe(panels: TranslatedPanel[]): string {
     .join("\n\n");
 }
 
+function hasAnyTranslatedBubble(panels: TranslatedPanel[]): boolean {
+  return panels.some(
+    (p) =>
+      p.bubbles.some((b) => b.arabic.trim().length > 0) ||
+      p.captions.some((c) => c.trim().length > 0)
+  );
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -856,7 +868,7 @@ export async function POST(req: NextRequest) {
       cached &&
       mode === "broadcast" &&
       cached.panels.length > 0 &&
-      cached.panels.some((p) => p.bubbles.length > 0 || p.captions.length > 0)
+      hasAnyTranslatedBubble(cached.panels)
     ) {
       return NextResponse.json(
         {
@@ -1020,12 +1032,16 @@ export async function POST(req: NextRequest) {
       translatedPanels.push(...chunkResults);
     }
 
-    chapterCache.set(targetUrl, {
-      title: pageTitle,
-      nextChapterUrl,
-      panels: translatedPanels,
-      updatedAt: Date.now(),
-    });
+    if (hasAnyTranslatedBubble(translatedPanels)) {
+      chapterCache.set(targetUrl, {
+        title: pageTitle,
+        nextChapterUrl,
+        panels: translatedPanels,
+        updatedAt: Date.now(),
+      });
+    } else {
+      chapterCache.delete(targetUrl);
+    }
 
     return NextResponse.json(
       {
