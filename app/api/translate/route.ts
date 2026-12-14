@@ -139,8 +139,8 @@ function parseBubbles(raw: string): BubbleItem[] {
             if (obj.position === "top") defaultY = 20;
             else if (obj.position === "bottom") defaultY = 80;
 
-            const xPct = clampNumber(obj.xPct ?? obj.x, 12, 88, 50);
-            const yPct = clampNumber(obj.yPct ?? obj.y, 8, 92, defaultY);
+            const xPct = clampNumber(obj.xPct ?? obj.x, 16, 84, 50);
+            const yPct = clampNumber(obj.yPct ?? obj.y, 12, 88, defaultY);
             const rawArabic =
               typeof obj.arabic === "string"
                 ? obj.arabic
@@ -182,7 +182,7 @@ function parseBubbles(raw: string): BubbleItem[] {
     {
       xPct: 50,
       yPct: 50,
-      arabic: fallbackCleaned.slice(0, 220),
+      arabic: fallbackCleaned.slice(0, 200),
     },
   ];
 }
@@ -244,18 +244,18 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 12000;
+      assistant.cooldownUntil = Date.now() + 10000;
       if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 12000));
+        await new Promise((r) => setTimeout(r, 10000));
       } else {
-        await new Promise((r) => setTimeout(r, 400));
+        await new Promise((r) => setTimeout(r, 300));
       }
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 4000;
-      await new Promise((r) => setTimeout(r, 700));
+      assistant.cooldownUntil = Date.now() + 3000;
+      await new Promise((r) => setTimeout(r, 600));
       continue;
     }
 
@@ -588,16 +588,16 @@ async function translatePreparedPanel(
       },
     },
     {
-      text: `أنت مترجم مانهوا محترف وذكي جداً.
-النظام الإحداثي للوحة: (0,0) أعلى اليسار و (100,100) أسفل اليمين.
-انظر إلى كل فقاعة كلام أو مربع نص أو نص إنجليزي ظاهر داخل الصورة فقط.
-لكل نص/فقاعة:
-1. ضع (xPct و yPct) مباشرة في منتصف الفقاعة الإنجليزية نفسها (وليس في الفراغ أو الزاوية).
-2. إذا كان هناك أكثر من فقاعة في اللوحة، ضع لكل فقاعة عنصراً مستقلاً بإحداثياتها الخاصة.
-3. ترجم النص إلى العربية السلسة والطبيعية بشكل مختصر ودقيق.
-أرجع JSON فقط بدون أي شرح أو markdown:
+      text: `أنت مترجم مانهوا محترف ودقيق جداً في تحديد أماكن الفقاعات.
+النظام الإحداثي للصورة: (0,0) أعلى اليسار و (100,100) أسفل اليمين.
+افحص الصورة من الأعلى للأسفل بدقة:
+- لكل فقاعة كلام أو مربع نص إنجليزي واضح في الصورة:
+  1. ضع (xPct و yPct) بالضبط على منتصف تلك الفقاعة الإنجليزية بعينها (لا تجمع فقاعتين معاً ولا تضعها في منطقة فارغة بعيدة).
+  2. إذا كان في الصورة عدة فقاعات، أعد لكل فقاعة عنصراً مستقلاً مرتباً من الأعلى للأسفل.
+  3. اكتب ترجمة عربية طبيعية، سلسة، ومختصرة تناسب حجم الفقاعة.
+أعد JSON فقط بدون أي شرح أو markdown:
 [{"xPct":50,"yPct":25,"arabic":"الترجمة العربية"}]
-إذا لم يكن هناك أي نص إنجليزي ظاهر داخل هذه الصورة، أرجع [].`,
+إذا لم يكن هناك أي نص إنجليزي ظاهر في الصورة، أعد [].`,
     },
   ]);
 
