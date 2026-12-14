@@ -299,6 +299,41 @@ function extractImageUrls(html: string, baseUrl: string): string[] {
   return found;
 }
 
+async function tryFetchImageBuffer(
+  imgUrl: string,
+  targetUrl: string
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const referers = [targetUrl, "https://m.webtoons.com/", "https://www.webtoons.com/"];
+
+  for (const ref of referers) {
+    try {
+      const res = await fetch(imgUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          Referer: ref,
+        },
+      });
+
+      if (!res.ok) continue;
+
+      const contentType = res.headers.get("content-type") || "image/jpeg";
+      if (contentType.includes("text/html")) continue;
+
+      const arr = await res.arrayBuffer();
+      const buf = Buffer.from(arr);
+      if (buf.length < 1000) continue;
+
+      return { buffer: buf, mimeType: contentType };
+    } catch {
+      // جرب المرجع التالي
+    }
+  }
+
+  return null;
+}
+
 export async function POST(req: NextRequest) {
   try {
     if (!GEMINI_API_KEY) {
@@ -345,7 +380,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "لم يتم العثور على صور اللوحات في صفحة الفصل (قد يحتاج الرابط لفتح في المتصفح أو لا يظهر صور اللوحات مباشرة في الكود).",
+            "لم يتم العثور على صور اللوحات في صفحة الفصل.",
         },
         { status: 404 }
       );
@@ -359,26 +394,21 @@ export async function POST(req: NextRequest) {
       i < allImageUrls.length && renderedImages.length < MAX_IMAGES;
       i++
     ) {
-      const imgUrl = allImageUrls[i];
-      const imgRes = await fetch(imgUrl, {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-          Referer: "https://m.webtoons.com/",
-        },
-      });
+      const fetched = await tryFetchImageBuffer(allImageUrls[i], targetUrl);
+      if (!fetched) continue;
 
-      if (!imgRes.ok) continue;
+      const { buffer: rawBuffer, mimeType } = fetched;
 
-      const arrayBuffer = await imgRes.arrayBuffer();
-      const rawBuffer = Buffer.from(arrayBuffer);
-
-      const meta = await sharp(rawBuffer).metadata();
-      if (!meta.width || !meta.height || meta.width < 150 || meta.height < 150) {
+      let meta;
+      try {
+        meta = await sharp(rawBuffer).metadata();
+      } catch {
         continue;
       }
 
-      const mimeType = imgRes.headers.get("content-type") || "image/jpeg";
+      if (!meta.width || !meta.height || meta.width < 150 || meta.height < 150) {
+        continue;
+      }
 
       const geminiRaw = await callGeminiWithRetry([
         {
@@ -414,7 +444,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "تم العثور على روابط ولكن تعذر تحميل أو معالجة لوحات الفصل من المصدر.",
+            "المصدر يحجب تحميل صور اللوحات مباشرة من الخادم؛ جرّبي رابط فصل من مصدر آخر أو افتحي الفصل واختبري رابطاً مباشراً للصور.",
         },
         { status: 502 }
       );
