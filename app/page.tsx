@@ -9,7 +9,7 @@ import {
   BookOpen,
   Sparkles,
   Loader2,
-  Radio,
+  RotateCcw,
   Eye,
   EyeOff,
 } from "lucide-react";
@@ -145,13 +145,12 @@ function guessNextChapterUrl(currentUrl: string): string | null {
   }
 }
 
-function buildFallbackPanels(imageList: string[]): TranslatedPanel[] {
-  return imageList.map((imgUrl: string, idx: number) => ({
-    panelNumber: idx + 1,
-    image: imgUrl,
-    captions: [],
-    bubbles: [],
-  }));
+function cleanDisplayText(raw: string): string {
+  return raw
+    .replace(/```json|```/gi, "")
+    .replace(/\*\*/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function normalizePanel(
@@ -171,11 +170,17 @@ function normalizePanel(
           if (!b || typeof b !== "object") return null;
           const bObj = b as Record<string, unknown>;
           const arabic =
-            typeof bObj.arabic === "string" ? bObj.arabic.trim() : "";
+            typeof bObj.arabic === "string" ? cleanDisplayText(bObj.arabic) : "";
           if (!arabic) return null;
           return {
-            xPct: typeof bObj.xPct === "number" ? bObj.xPct : 50,
-            yPct: typeof bObj.yPct === "number" ? bObj.yPct : 50,
+            xPct:
+              typeof bObj.xPct === "number" && Number.isFinite(bObj.xPct)
+                ? bObj.xPct
+                : 50,
+            yPct:
+              typeof bObj.yPct === "number" && Number.isFinite(bObj.yPct)
+                ? bObj.yPct
+                : 50,
             arabic,
           };
         })
@@ -183,9 +188,9 @@ function normalizePanel(
     : [];
 
   const captions = Array.isArray(obj.captions)
-    ? obj.captions.filter(
-        (c: unknown): c is string => typeof c === "string" && c.trim().length > 0
-      )
+    ? obj.captions
+        .map((c: unknown) => (typeof c === "string" ? cleanDisplayText(c) : ""))
+        .filter((c: string) => c.length > 0)
     : bubbles.map((b: BubbleItem) => b.arabic);
 
   return {
@@ -216,177 +221,20 @@ export default function Home() {
   const [panels, setPanels] = useState<TranslatedPanel[]>([]);
   const [images, setImages] = useState<string[]>([]);
   const [loadingChapter, setLoadingChapter] = useState(false);
-  const [broadcasting, setBroadcasting] = useState(false);
-  const [broadcastReady, setBroadcastReady] = useState(false);
+  const [chapterReady, setChapterReady] = useState(false);
   const [showSummaryList, setShowSummaryList] = useState(false);
   const [error, setError] = useState("");
 
-  const broadcastLockRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
 
-  async function runBroadcastStream(
-    target: string,
-    basePanels: TranslatedPanel[]
-  ) {
-    if (!target || broadcastLockRef.current) return;
-    broadcastLockRef.current = true;
-    setBroadcasting(true);
-    setError("");
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
-    const workingPanels: TranslatedPanel[] = basePanels.map((p) => ({
-      ...p,
-      captions: [...p.captions],
-      bubbles: [...p.bubbles],
-    }));
-
-    try {
-      const response = await fetch("/api/translate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          url: target,
-          mode: "broadcast",
-          stream: true,
-        }),
-      });
-
-      const contentType = response.headers.get("content-type") || "";
-
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || "تعذر بث الترجمة العربية");
-      }
-
-      if (contentType.includes("application/x-ndjson") && response.body) {
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() || "";
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-
-            try {
-              const event = JSON.parse(trimmed) as Record<string, unknown>;
-
-              if (event.type === "meta") {
-                if (typeof event.title === "string" && event.title) {
-                  setChapter(event.title);
-                }
-                if (typeof event.nextChapterUrl === "string" && event.nextChapterUrl) {
-                  setNextUrl(event.nextChapterUrl);
-                }
-              } else if (event.type === "panel" && event.panel) {
-                const incoming = normalizePanel(
-                  event.panel,
-                  0,
-                  workingPanels[0]?.image || ""
-                );
-                const targetIdx = workingPanels.findIndex(
-                  (item) => item.panelNumber === incoming.panelNumber
-                );
-
-                if (targetIdx >= 0) {
-                  workingPanels[targetIdx] = {
-                    ...workingPanels[targetIdx],
-                    ...incoming,
-                    image: incoming.image || workingPanels[targetIdx].image,
-                  };
-                } else {
-                  workingPanels.push(incoming);
-                  workingPanels.sort((a, b) => a.panelNumber - b.panelNumber);
-                }
-
-                setPanels([...workingPanels]);
-                setBroadcastReady(true);
-              } else if (event.type === "done") {
-                const summary =
-                  typeof event.translation === "string" && event.translation.trim()
-                    ? event.translation
-                        .replace(/```json|```/gi, "")
-                        .replace(/\*\*/g, "")
-                        .trim()
-                    : buildSummaryFromPanels(workingPanels);
-                setTranslatedText(summary);
-                setBroadcastReady(true);
-              } else if (event.type === "error") {
-                throw new Error(
-                  typeof event.error === "string"
-                    ? event.error
-                    : "حدث خطأ أثناء بث الترجمة"
-                );
-              }
-            } catch (parseErr) {
-              if (parseErr instanceof Error && parseErr.message.includes("بث")) {
-                throw parseErr;
-              }
-            }
-          }
-        }
-
-        if (buffer.trim()) {
-          try {
-            const lastEvent = JSON.parse(buffer.trim()) as Record<string, unknown>;
-            if (lastEvent.type === "done" && typeof lastEvent.translation === "string") {
-              setTranslatedText(
-                lastEvent.translation.replace(/```json|```/gi, "").replace(/\*\*/g, "").trim()
-              );
-            }
-          } catch {
-            // ignore trailing fragment
-          }
-        }
-
-        setTranslatedText((prev) => prev || buildSummaryFromPanels(workingPanels));
-        setBroadcastReady(true);
-      } else {
-        const data = await response.json();
-        const rawTranslation =
-          typeof data.translation === "string"
-            ? data.translation
-            : typeof data.translatedText === "string"
-            ? data.translatedText
-            : "";
-
-        const finalTranslation = rawTranslation
-          .replace(/```json|```/gi, "")
-          .replace(/\*\*/g, "")
-          .trim();
-
-        const updatedPanels: TranslatedPanel[] = Array.isArray(data.panels)
-          ? data.panels.map((p: unknown, idx: number) =>
-              normalizePanel(
-                p,
-                idx,
-                workingPanels[idx]?.image || images[idx] || ""
-              )
-            )
-          : workingPanels;
-
-        setPanels(updatedPanels);
-        setTranslatedText(finalTranslation || buildSummaryFromPanels(updatedPanels));
-        setBroadcastReady(true);
-      }
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "حدث خطأ أثناء بث الترجمة"
-      );
-    } finally {
-      setBroadcasting(false);
-      broadcastLockRef.current = false;
-    }
-  }
-
-  async function loadChapter(targetUrl?: string) {
+  async function loadAndTranslateChapter(targetUrl?: string) {
     const finalUrl = (targetUrl ?? url).trim();
 
     if (!finalUrl) {
@@ -405,10 +253,13 @@ export default function Home() {
       setUrl(targetUrl);
     }
 
-    broadcastLockRef.current = false;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoadingChapter(true);
-    setBroadcasting(false);
-    setBroadcastReady(false);
+    setChapterReady(false);
     setShowSummaryList(false);
     setError("");
     setTranslatedText("");
@@ -422,13 +273,20 @@ export default function Home() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ url: finalUrl, mode: "fetch" }),
+        signal: controller.signal,
+        body: JSON.stringify({
+          url: finalUrl,
+          mode: "broadcast",
+          stream: false,
+        }),
       });
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
+
+      if (seq !== requestSeqRef.current) return;
 
       if (!response.ok) {
-        throw new Error(data.error || "تعذر جلب الفصل");
+        throw new Error(data.error || "تعذر جلب أو ترجمة الفصل");
       }
 
       const receivedPanels: TranslatedPanel[] = Array.isArray(data.panels)
@@ -449,59 +307,68 @@ export default function Home() {
         throw new Error("تم استلام الرد ولكن لم تظهر صور الفصل.");
       }
 
-      const initialPanels =
+      const finalPanels: TranslatedPanel[] =
         receivedPanels.length > 0
           ? receivedPanels
-          : buildFallbackPanels(receivedImages);
+          : receivedImages.map((imgUrl: string, idx: number) => ({
+              panelNumber: idx + 1,
+              image: imgUrl,
+              captions: [],
+              bubbles: [],
+            }));
+
+      const rawSummary =
+        typeof data.translation === "string"
+          ? data.translation
+          : typeof data.translatedText === "string"
+          ? data.translatedText
+          : "";
+
+      const cleanedSummary = rawSummary
+        .replace(/```json|```/gi, "")
+        .replace(/\*\*/g, "")
+        .trim();
 
       setActiveUrl(finalUrl);
       setChapter(data.title || "الفصل");
       setImages(receivedImages);
-      setPanels(initialPanels);
+      setPanels(finalPanels);
+      setTranslatedText(cleanedSummary || buildSummaryFromPanels(finalPanels));
       setNextUrl(
         typeof data.nextChapterUrl === "string" && data.nextChapterUrl
           ? data.nextChapterUrl
           : guessNextChapterUrl(finalUrl)
       );
-
-      setLoadingChapter(false);
-
-      // يبدأ بث الترجمة تلقائياً فوراً بدون انتظار ضغطة زر
-      void runBroadcastStream(finalUrl, initialPanels);
+      setChapterReady(true);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      if (err instanceof Error && err.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "حدث خطأ غير متوقع");
-      setLoadingChapter(false);
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setLoadingChapter(false);
+      }
     }
-  }
-
-  async function startArabicBroadcast() {
-    const target = (activeUrl || url).trim();
-    if (!target || broadcasting) return;
-    const base = panels.length > 0 ? panels : buildFallbackPanels(images);
-    await runBroadcastStream(target, base);
   }
 
   async function nextChapter() {
     const candidateNext = nextUrl || guessNextChapterUrl(activeUrl || url);
 
     if (!candidateNext) {
+      abortControllerRef.current?.abort();
       setTranslatedText("");
       setImages([]);
       setPanels([]);
       setChapter("");
-      setBroadcastReady(false);
+      setChapterReady(false);
       setError("ضعي رابط الفصل التالي للمتابعة");
       window.scrollTo({ top: 0, behavior: "auto" });
       return;
     }
 
     window.scrollTo({ top: 0, behavior: "auto" });
-    await loadChapter(candidateNext);
+    await loadAndTranslateChapter(candidateNext);
   }
-
-  const isBusy = loadingChapter || broadcasting;
-  const displayPanels: TranslatedPanel[] =
-    panels.length > 0 ? panels : buildFallbackPanels(images);
 
   return (
     <main dir="rtl" className="relative min-h-screen bg-[#0c0b10] text-white">
@@ -520,7 +387,7 @@ export default function Home() {
           </div>
 
           <span className="rounded-full border border-purple-500/30 px-4 py-2 text-xs text-purple-300">
-            ترجمة ذكية
+            ترجمة ذكية جاهزة
           </span>
         </div>
       </header>
@@ -538,8 +405,8 @@ export default function Home() {
           </h2>
 
           <p className="mx-auto max-w-xl leading-8 text-gray-400">
-            أدخلي رابط فصل المانهوا باللغة الإنجليزية، وسيعمل وِصال على عرض
-            الفصل وبث الترجمة العربية تلقائياً بشكل حي وواضح.
+            أدخلي رابط فصل المانهوا وسيقوم وِصال بتجهيز الفصل وترجمته بالكامل
+            ليظهر أمامكِ جاهزاً ومرتباً دفعة واحدة.
           </p>
         </div>
 
@@ -555,28 +422,28 @@ export default function Home() {
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") loadChapter();
+                if (e.key === "Enter") loadAndTranslateChapter();
               }}
-              placeholder="https://www.webtoons.com/..."
+              placeholder="https://mangadex.org/chapter/..."
               className="w-full bg-transparent text-sm text-white outline-none placeholder:text-gray-600"
               dir="ltr"
             />
           </div>
 
           <button
-            onClick={() => loadChapter()}
-            disabled={isBusy}
+            onClick={() => loadAndTranslateChapter()}
+            disabled={loadingChapter}
             className="mt-5 flex w-full items-center justify-center gap-3 rounded-2xl bg-purple-600 py-4 font-bold transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {loadingChapter ? (
               <>
                 <Loader2 className="animate-spin" size={20} />
-                جارٍ تجهيز الفصل...
+                جارٍ تجهيز الفصل وترجمته...
               </>
             ) : (
               <>
                 <BookOpen size={20} />
-                عرض الفصل
+                عرض الفصل المترجم
               </>
             )}
           </button>
@@ -588,7 +455,7 @@ export default function Home() {
           )}
         </div>
 
-        {displayPanels.length > 0 && (
+        {chapterReady && panels.length > 0 && (
           <section className="mt-8 rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 md:p-8">
             <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5">
               <div className="flex items-center gap-3">
@@ -598,26 +465,15 @@ export default function Home() {
 
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
-                  onClick={startArabicBroadcast}
-                  disabled={broadcasting}
+                  onClick={() => loadAndTranslateChapter(activeUrl || url)}
+                  disabled={loadingChapter}
                   className="flex items-center gap-2 rounded-xl bg-purple-600 px-4 py-2.5 text-sm font-bold text-white transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {broadcasting ? (
-                    <>
-                      <Loader2 className="animate-spin" size={17} />
-                      جارٍ بث الترجمة تلقائياً...
-                    </>
-                  ) : (
-                    <>
-                      <Radio size={17} />
-                      {broadcastReady
-                        ? "إعادة بث الترجمة العربية"
-                        : "بث الترجمة العربية"}
-                    </>
-                  )}
+                  <RotateCcw size={16} />
+                  إعادة ترجمة الفصل
                 </button>
 
-                {broadcastReady && translatedText && (
+                {translatedText && (
                   <button
                     onClick={() => setShowSummaryList((prev: boolean) => !prev)}
                     className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#0e0d13] px-3.5 py-2.5 text-xs font-semibold text-gray-200 transition hover:border-purple-500/40"
@@ -639,7 +495,7 @@ export default function Home() {
             </div>
 
             <div className="mb-8 flex flex-col items-center gap-5">
-              {displayPanels.map((panel: TranslatedPanel) => (
+              {panels.map((panel: TranslatedPanel) => (
                 <div
                   key={panel.panelNumber}
                   className="relative w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13]"
@@ -651,7 +507,7 @@ export default function Home() {
                     className="block w-full object-contain"
                   />
 
-                  {broadcastReady && panel.bubbles.length > 0 && (
+                  {panel.bubbles.length > 0 && (
                     <div
                       aria-label={`ترجمة اللوحة ${panel.panelNumber}`}
                       className="pointer-events-none absolute inset-0"
@@ -675,7 +531,7 @@ export default function Home() {
               ))}
             </div>
 
-            {broadcastReady && showSummaryList && translatedText && (
+            {showSummaryList && translatedText && (
               <article className="mb-6 whitespace-pre-wrap rounded-2xl border border-white/10 bg-[#0e0d13] p-5 text-right leading-9 text-gray-200">
                 {translatedText}
               </article>
@@ -684,12 +540,12 @@ export default function Home() {
             <div className="mt-8 flex justify-between gap-3">
               <button
                 onClick={() => {
-                  broadcastLockRef.current = false;
+                  abortControllerRef.current?.abort();
                   setTranslatedText("");
                   setImages([]);
                   setPanels([]);
                   setChapter("");
-                  setBroadcastReady(false);
+                  setChapterReady(false);
                   setShowSummaryList(false);
                 }}
                 className="flex items-center gap-2 rounded-xl border border-white/10 px-5 py-3 text-sm hover:bg-white/5"
@@ -700,7 +556,7 @@ export default function Home() {
 
               <button
                 onClick={nextChapter}
-                disabled={isBusy}
+                disabled={loadingChapter}
                 className="flex items-center gap-2 rounded-xl bg-purple-600 px-5 py-3 text-sm font-bold hover:bg-purple-500 disabled:opacity-60"
               >
                 التالي
