@@ -4,7 +4,7 @@ import sharp from "sharp";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const MODEL_NAME = "gemini-3.5-flash-lite";
-const MAX_IMAGES = 8;
+const MAX_IMAGES = 6;
 
 interface PanelCaption {
   position: "top" | "middle" | "bottom";
@@ -98,7 +98,7 @@ async function renderOverlaysOnPanel(
     return `data:image/jpeg;base64,${out.toString("base64")}`;
   }
 
-  const fontSize = Math.max(16, Math.min(24, Math.round(width / 32)));
+  const fontSize = Math.max(16, Math.min(24, Math.round(width / 30)));
   const lineHeight = Math.round(fontSize * 1.4);
   const maxChars = Math.max(22, Math.floor((width * 0.72) / (fontSize * 0.6)));
   const boxWidth = Math.round(width * 0.78);
@@ -251,20 +251,21 @@ function extractImageUrls(html: string, baseUrl: string): string[] {
     }
   });
 
+  const normalizedHtml = html.replace(/\\u002F/g, "/").replace(/\\\//g, "/");
   const regexMatches =
-    html.match(
+    normalizedHtml.match(
       /https?:\/\/[^"'\\\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>]*)?/gi
     ) || [];
 
   const allRaw = [...imgAttrCandidates, ...regexMatches];
 
   const isExcludedAsset = (u: string) =>
-    /logo|icon|avatar|badge|banner|pixel|tracker|sprite|profile|character|promo|ad|thumb|cover|creator|author/i.test(
+    /logo|icon|avatar|badge|banner|pixel|tracker|sprite|profile|promo|ad|thumb|cover|creator|author/i.test(
       u
     );
 
   const isLikelyPanel = (u: string) =>
-    /webtoon-phinf|comic|episode|viewer|chapter|panel|page|manhwa|manga|img/i.test(
+    /webtoon-phinf|comic|episode|viewer|chapter|panel|page|manhwa|manga/i.test(
       u
     );
 
@@ -321,7 +322,7 @@ export async function POST(req: NextRequest) {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-        Referer: "https://www.webtoons.com/",
+        Referer: "https://m.webtoons.com/",
       },
     });
 
@@ -342,7 +343,10 @@ export async function POST(req: NextRequest) {
     const allImageUrls = extractImageUrls(html, targetUrl);
     if (allImageUrls.length === 0) {
       return NextResponse.json(
-        { error: "لم يتم العثور على صور داخل رابط الفصل" },
+        {
+          error:
+            "لم يتم العثور على صور اللوحات في صفحة الفصل (قد يحتاج الرابط لفتح في المتصفح أو لا يظهر صور اللوحات مباشرة في الكود).",
+        },
         { status: 404 }
       );
     }
@@ -350,13 +354,17 @@ export async function POST(req: NextRequest) {
     const renderedImages: string[] = [];
     const summaryParts: string[] = [];
 
-    for (let i = 0; i < allImageUrls.length && renderedImages.length < MAX_IMAGES; i++) {
+    for (
+      let i = 0;
+      i < allImageUrls.length && renderedImages.length < MAX_IMAGES;
+      i++
+    ) {
       const imgUrl = allImageUrls[i];
       const imgRes = await fetch(imgUrl, {
         headers: {
           "User-Agent":
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-          Referer: targetUrl,
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+          Referer: "https://m.webtoons.com/",
         },
       });
 
@@ -366,8 +374,7 @@ export async function POST(req: NextRequest) {
       const rawBuffer = Buffer.from(arrayBuffer);
 
       const meta = await sharp(rawBuffer).metadata();
-      // استبعاد الصور الصغيرة جدًا مثل الأيقونات أو صور الشخصيات المصغرة
-      if (!meta.width || !meta.height || meta.width < 400 || meta.height < 250) {
+      if (!meta.width || !meta.height || meta.width < 150 || meta.height < 150) {
         continue;
       }
 
@@ -405,7 +412,10 @@ export async function POST(req: NextRequest) {
 
     if (renderedImages.length === 0) {
       return NextResponse.json(
-        { error: "تعذر تحميل أو معالجة لوحات الفصل" },
+        {
+          error:
+            "تم العثور على روابط ولكن تعذر تحميل أو معالجة لوحات الفصل من المصدر.",
+        },
         { status: 502 }
       );
     }
