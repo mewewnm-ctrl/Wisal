@@ -24,7 +24,6 @@ function extractChapterImages(html: string, baseUrl: string): string[] {
 
   const candidates = new Set<string>();
 
-  // 1) التقاط روابط الصور المرتبطة بـ pstatic.net من أي مكان في الصفحة
   const pstaticMatches = unescaped.matchAll(
     /https?:\/\/[^"'\s<>\\)]*pstatic\.net[^"'\s<>\\)]*/gi
   );
@@ -34,7 +33,6 @@ function extractChapterImages(html: string, baseUrl: string): string[] {
     }
   }
 
-  // 2) التقاط سمات الصور الشائعة في صفحات المانهوا
   const attrMatches = unescaped.matchAll(
     /(?:data-url|data-src|data-original|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']/gi
   );
@@ -64,7 +62,6 @@ function extractChapterImages(html: string, baseUrl: string): string[] {
         lower.includes("stair") ||
         lower.includes("blank");
 
-      // تفضيل صور محتوى الفصول من pstatic.net
       const looksLikePanel =
         lower.includes("webtoon-phinf.pstatic.net") ||
         lower.includes("pstatic.net");
@@ -201,7 +198,9 @@ export async function POST(req: NextRequest) {
     }
 
     const loadedParts = await Promise.all(
-      imageUrls.map((imgUrl) => fetchImagePart(imgUrl, chapterUrl.toString()))
+      imageUrls
+        .slice(0, 4)
+        .map((imgUrl) => fetchImagePart(imgUrl, chapterUrl.toString()))
     );
     const imageParts = loadedParts.filter(
       (part): part is GeminiInlinePart => part !== null
@@ -217,35 +216,51 @@ export async function POST(req: NextRequest) {
     const prompt =
       "استخرج جميع الحوارات والنصوص الإنجليزية الظاهرة في صور المانهوا وترجمها إلى اللغة العربية بأسلوب واضح وسلس، واذكر رقم كل صورة متبوعًا بترجمتها.";
 
-    const geminiResponse = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(
-        apiKey
-      )}`,
-      {
+    const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(
+      apiKey
+    )}`;
+
+    const payloadBody = JSON.stringify({
+      contents: [
+        {
+          parts: [{ text: prompt }, ...imageParts],
+        },
+      ],
+    });
+
+    let geminiResponse: Response | null = null;
+    let geminiPayload: any = null;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      geminiResponse = await fetch(geminiUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [{ text: prompt }, ...imageParts],
-            },
-          ],
-        }),
+        body: payloadBody,
         cache: "no-store",
+      });
+
+      geminiPayload = await geminiResponse.json().catch(() => null);
+
+      if (
+        (geminiResponse.status !== 503 && geminiResponse.status !== 429) ||
+        attempt === 3
+      ) {
+        break;
       }
-    );
 
-    const geminiPayload = await geminiResponse.json().catch(() => null);
+      await new Promise((resolve) => setTimeout(resolve, 1200 * attempt));
+    }
 
-    if (!geminiResponse.ok) {
+    if (!geminiResponse || !geminiResponse.ok) {
+      const statusCode = geminiResponse?.status ?? 502;
       const apiErrorMessage: string =
         typeof geminiPayload?.error?.message === "string"
           ? geminiPayload.error.message
           : "رفضت خدمة Gemini الطلب.";
 
-      if (geminiResponse.status === 401 || geminiResponse.status === 403) {
+      if (statusCode === 401 || statusCode === 403) {
         return NextResponse.json(
           {
             error: `تعذرت الترجمة. تحققي من مفتاح Gemini (${apiErrorMessage}).`,
@@ -254,7 +269,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      if (geminiResponse.status === 429) {
+      if (statusCode === 429) {
         return NextResponse.json(
           {
             error:
@@ -266,7 +281,7 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json(
         {
-          error: `خطأ من خدمة Gemini (${geminiResponse.status}): ${apiErrorMessage}`,
+          error: `خطأ من خدمة Gemini (${statusCode}): ${apiErrorMessage}`,
         },
         { status: 502 }
       );
