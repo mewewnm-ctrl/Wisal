@@ -121,17 +121,48 @@ function clampNumber(
   return Math.max(min, Math.min(max, Math.round(num)));
 }
 
+function isGarbledOrTechnicalText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (/^(لا توجد نصوص|no text|none|null|\[\]|\{\})$/i.test(trimmed)) {
+    return true;
+  }
+  if (/\b(box_?2d|xPct|yPct|boxBg|label|arabic|position|text)\b/i.test(trimmed)) {
+    return true;
+  }
+  // استبعاد السلاسل التي تحتوي فواصل وأرقام متتالية مثل ,,,718,283,276,:label,946,1000,50
+  const commaCount = (trimmed.match(/,/g) || []).length;
+  const digitCount = (trimmed.match(/\d/g) || []).length;
+  if (commaCount >= 3 && digitCount >= 4) {
+    return true;
+  }
+  if (/^[\s,.:;[\]{}()\-+*/\\0-9]+$/.test(trimmed)) {
+    return true;
+  }
+  // إذا كان النص الإنجليزي طويلاً ولم يترجم إلى العربية
+  const hasArabic = /[\u0600-\u06FF]/.test(trimmed);
+  if (!hasArabic && trimmed.length > 24) {
+    return true;
+  }
+  return false;
+}
+
 function sanitizeArabicText(text: string): string {
-  return text
+  const cleaned = text
     .replace(/```json|```/gi, "")
     .replace(/\*\*/g, "")
     .replace(/[{}\[\]"]/g, "")
     .replace(
-      /\b(xPct|yPct|box_2d|boxBg|arabic|position|text)\s*:\s*[^,\n]+/gi,
+      /\b(xPct|yPct|box_?2d|boxBg|arabic|position|text|label)\s*[:=]\s*[^,\n]+/gi,
       ""
     )
     .replace(/\s+/g, " ")
     .trim();
+
+  if (isGarbledOrTechnicalText(cleaned)) {
+    return "";
+  }
+  return cleaned;
 }
 
 function deOverlapBubbles(items: BubbleItem[]): BubbleItem[] {
@@ -180,15 +211,12 @@ function parseBubblesFromBoxOrCoords(raw: string): BubbleItem[] {
               ? obj.arabic
               : typeof obj.text === "string"
               ? obj.text
+              : typeof obj.label === "string"
+              ? obj.label
               : "";
 
           const arabic = sanitizeArabicText(rawArabic);
-          if (
-            !arabic ||
-            /^(لا توجد نصوص|no text|none|null|\[\])$/i.test(arabic)
-          ) {
-            continue;
-          }
+          if (!arabic) continue;
 
           let xPct = 50;
           let yPct = 50;
@@ -229,22 +257,7 @@ function parseBubblesFromBoxOrCoords(raw: string): BubbleItem[] {
     // fallback if JSON is truncated
   }
 
-  const fallbackCleaned = sanitizeArabicText(cleaned);
-  if (
-    !fallbackCleaned ||
-    /^(لا توجد نصوص|no text|none|null|\[\])$/i.test(fallbackCleaned) ||
-    /^[0-9.,:\s-]+$/.test(fallbackCleaned)
-  ) {
-    return [];
-  }
-
-  return [
-    {
-      xPct: 50,
-      yPct: 50,
-      arabic: fallbackCleaned.slice(0, 200),
-    },
-  ];
+  return [];
 }
 
 async function callGeminiOnAssistant(
@@ -647,39 +660,39 @@ async function translatePreparedPanelAccurate(
   panelNumber: number
 ): Promise<TranslatedPanel> {
   const promptText = `أنت مترجم مانهوا محترف وخبير في صياغة الحوارات العربية الطبيعية.
-افحص هذه اللوحة كاملة من أول سطر في الأعلى إلى آخر سطر في الأسفل (بما في ذلك أسفل الصورة):
-1. استخرج كل فقاعة كلام أو مربع نص أو عبارة إنجليزية ظاهرة فعلياً في الصورة ولا تترك أي فقاعة في الأسفل.
+افحص هذه اللوحة كاملة من أول سطر في الأعلى إلى آخر سطر في الأسفل:
+1. حدد كل فقاعة كلام أو مربع نص أو عبارة إنجليزية ظاهرة فعلياً داخل الصورة ولا تتجاهل أي فقاعة في الأعلى أو الوسط أو الأسفل.
 2. أعطِ لكل فقاعة مستقلة "box_2d": [ymin, xmin, ymax, xmax] على مقياس من 0 إلى 1000 يحيط بالفقاعة نفسها.
-3. اكتب "arabic" بترجمة عربية طبيعية وسلسة ومناسبة لأجواء المانهوا (تجنب الترجمة الحرفية الركيكة أو بقايا الإنجليزية).
+3. اكتب "arabic" بترجمة عربية طبيعية وسلسة ومناسبة لأجواء المانهوا (تجنب الترجمة الحرفية الركيكة، ولا تكتب أي أرقام أو رموز أو كلمات إنجليزية خام).
 
 أعد JSON فقط بدون أي شرح أو markdown:
 [{"box_2d":[120,250,240,750],"arabic":"الترجمة العربية السلسة"}]
-إذا لم يكن هناك نص إنجليزي ظاهر داخل اللوحة، أعد [].`;
+إذا لم يكن هناك أي نص إنجليزي ظاهر داخل اللوحة، أعد [].`;
 
-  let geminiRaw = "";
-  try {
-    geminiRaw = await callMultiAssistantSmart(pool, [
-      {
-        inlineData: {
-          mimeType: "image/jpeg",
-          data: geminiBuffer.toString("base64"),
+  let bubbles: BubbleItem[] = [];
+
+  for (let retry = 0; retry < 2; retry++) {
+    try {
+      const geminiRaw = await callMultiAssistantSmart(pool, [
+        {
+          inlineData: {
+            mimeType: "image/jpeg",
+            data: geminiBuffer.toString("base64"),
+          },
         },
-      },
-      { text: promptText },
-    ]);
-  } catch {
-    geminiRaw = await callMultiAssistantSmart(pool, [
-      {
-        inlineData: {
-          mimeType: "image/jpeg",
-          data: geminiBuffer.toString("base64"),
-        },
-      },
-      { text: promptText },
-    ]);
+        { text: promptText },
+      ]);
+
+      bubbles = parseBubblesFromBoxOrCoords(geminiRaw);
+      if (bubbles.length > 0 || retry === 1) {
+        break;
+      }
+    } catch {
+      if (retry === 1) {
+        bubbles = [];
+      }
+    }
   }
-
-  const bubbles = parseBubblesFromBoxOrCoords(geminiRaw);
 
   return {
     panelNumber,
