@@ -127,7 +127,9 @@ function isGarbledOrTechnicalText(text: string): boolean {
   if (/^(لا توجد نصوص|no text|none|null|\[\]|\{\})$/i.test(trimmed)) {
     return true;
   }
-  if (/\b(box_?2d|xPct|yPct|boxBg|label|arabic|position|text)\b/i.test(trimmed)) {
+  if (
+    /\b(box_?2d|xPct|yPct|boxBg|label|arabic|position|text)\b/i.test(trimmed)
+  ) {
     return true;
   }
   const commaCount = (trimmed.match(/,/g) || []).length;
@@ -272,6 +274,7 @@ async function callGeminiOnAssistant(
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
       }),
+      signal: AbortSignal.timeout(12000),
     });
 
     const data = await response.json().catch(() => ({}));
@@ -293,6 +296,13 @@ async function callGeminiOnAssistant(
         .trim() || "";
 
     return { ok: true, status: response.status, text };
+  } catch {
+    return {
+      ok: false,
+      status: 504,
+      text: "",
+      errorMsg: "انتهت مهلة الاتصال بالمساعد الذكي",
+    };
   } finally {
     assistant.inFlight = Math.max(0, assistant.inFlight - 1);
   }
@@ -320,18 +330,18 @@ async function callMultiAssistantSmart(
     lastError = res.errorMsg || lastError;
 
     if (res.status === 429) {
-      assistant.cooldownUntil = Date.now() + 2500;
+      assistant.cooldownUntil = Date.now() + 1800;
       if (pool.length === 1 && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 2500));
+        await new Promise((r) => setTimeout(r, 1500));
       } else {
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => setTimeout(r, 30));
       }
       continue;
     }
 
     if (res.status >= 500) {
-      assistant.cooldownUntil = Date.now() + 1000;
-      await new Promise((r) => setTimeout(r, 150));
+      assistant.cooldownUntil = Date.now() + 800;
+      await new Promise((r) => setTimeout(r, 100));
       continue;
     }
 
@@ -339,6 +349,47 @@ async function callMultiAssistantSmart(
   }
 
   throw new Error(lastError);
+}
+
+async function fetchViaFlareSolverr(
+  targetUrl: string
+): Promise<{ ok: boolean; html: string }> {
+  const baseSolverUrl = (process.env.FLARESOLVERR_URL || "").trim();
+  if (!baseSolverUrl) {
+    return { ok: false, html: "" };
+  }
+
+  const endpoint = baseSolverUrl.endsWith("/v1")
+    ? baseSolverUrl
+    : `${baseSolverUrl.replace(/\/+$/, "")}/v1`;
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cmd: "request.get",
+        url: targetUrl,
+        maxTimeout: 45000,
+      }),
+      signal: AbortSignal.timeout(50000),
+    });
+
+    if (!res.ok) return { ok: false, html: "" };
+
+    const data = (await res.json().catch(() => null)) as {
+      solution?: { response?: string };
+    } | null;
+
+    const html = data?.solution?.response || "";
+    if (!html || html.length < 500) {
+      return { ok: false, html: "" };
+    }
+
+    return { ok: true, html };
+  } catch {
+    return { ok: false, html: "" };
+  }
 }
 
 async function fetchChapterSmart(
@@ -393,7 +444,7 @@ async function fetchChapterSmart(
       const res = await fetch(targetUrl, {
         headers,
         redirect: "follow",
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(7000),
       });
       lastStatus = res.status;
 
@@ -591,7 +642,7 @@ async function tryFetchImageBuffer(
           "Sec-Fetch-Site": "cross-site",
         },
         redirect: "follow",
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(6000),
       });
 
       if (!res.ok) continue;
@@ -638,10 +689,10 @@ async function prepareCleanPanelImage(
       .toBuffer(),
     sharp(rawBuffer)
       .resize({
-        width: meta.width > 560 ? 560 : meta.width,
+        width: meta.width > 480 ? 480 : meta.width,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 66 })
+      .jpeg({ quality: 60 })
       .toBuffer(),
   ]);
 
@@ -657,15 +708,13 @@ async function translatePreparedPanelAccurate(
   geminiBuffer: Buffer,
   panelNumber: number
 ): Promise<TranslatedPanel> {
-  const promptText = `أنت مترجم مانهوا محترف وذكي جداً وخبير في صياغة الحوارات العربية الطبيعية.
-افحص هذه اللوحة كاملة من أول سطر في الأعلى إلى آخر سطر في الأسفل:
-1. استخرج كل فقاعة كلام أو مربع نص أو عبارة إنجليزية ظاهرة فعلياً داخل الصورة بالترتيب الطبيعي من الأعلى إلى الأسفل، ولا تتجاهل أي فقاعة في الأعلى أو الوسط أو الأسفل.
-2. أعطِ لكل فقاعة مستقلة "box_2d": [ymin, xmin, ymax, xmax] على مقياس من 0 إلى 1000 يحيط بالفقاعة نفسها.
-3. اكتب "arabic" بترجمة عربية طبيعية وسلسة ومفهومة ومناسبة لأجواء المانهوا (راعي سياق الحوار ولا تترجم حرفياً بشكل ركيك، ولا تكتب أي أرقام أو رموز أو كلمات إنجليزية خام).
+  const promptText = `اقرأ وترجم كل فقاعة حوار أو نص إنجليزي في هذه اللوحة من الأعلى إلى الأسفل بسرعة ودقة:
+1. حدد مكان كل فقاعة عبر "box_2d": [ymin, xmin, ymax, xmax] (0-1000).
+2. اكتب "arabic" بترجمة عربية طبيعية ومفهومة للمانهوا بدون أي أرقام أو رموز أو كلمات إنجليزية خام.
 
-أعد JSON فقط بدون أي شرح أو markdown:
-[{"box_2d":[120,250,240,750],"arabic":"الترجمة العربية السلسة"}]
-إذا لم يكن هناك أي نص إنجليزي ظاهر داخل اللوحة، أعد [].`;
+أعد JSON فقط:
+[{"box_2d":[120,250,240,750],"arabic":"الترجمة"}]
+إذا لا يوجد نص أعد [].`;
 
   let bubbles: BubbleItem[] = [];
 
@@ -845,20 +894,29 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    let html = "";
     const pageRes = await fetchChapterSmart(targetUrl);
-    if (!pageRes.ok) {
+    if (pageRes.ok) {
+      html = pageRes.html;
+    } else if (pageRes.status === 403 && process.env.FLARESOLVERR_URL) {
+      const solved = await fetchViaFlareSolverr(targetUrl);
+      if (solved.ok) {
+        html = solved.html;
+      }
+    }
+
+    if (!html) {
       return NextResponse.json(
         {
           error:
             pageRes.status === 403
-              ? "هذا الموقع محمي بجدار حماية يمنع الوصول الآلي من السيرفر (403)؛ جرّبي رابط فصل من موقع آخر لا يستخدم حماية Cloudflare."
+              ? "هذا الموقع محمي بجدار حماية يمنع الوصول الآلي من السيرفر (403)؛ جرّبي رابط فصل من موقع آخر لا يستخدم حماية Cloudflare أو اربطي FLARESOLVERR_URL."
               : `تعذر فتح صفحة الفصل (${pageRes.status})`,
         },
         { status: pageRes.status === 403 ? 403 : 502 }
       );
     }
 
-    const html = pageRes.html;
     const $ = cheerio.load(html);
     const pageTitle =
       $("meta[property='og:title']").attr("content")?.trim() ||
@@ -948,18 +1006,19 @@ export async function POST(req: NextRequest) {
       const encoder = new TextEncoder();
       const readable = new ReadableStream({
         async start(controller) {
-          const resultsByIndex: Array<TranslatedPanel | null> = Array.from(
-            { length: preparedPanels.length },
-            () => null
+          const resultsByIndex: Array<TranslatedPanel> = preparedPanels.map(
+            (p) => ({
+              panelNumber: p.panelNumber,
+              image: p.displayImage,
+              captions: [],
+              bubbles: [],
+            })
           );
           let nextFlushIndex = 0;
 
           const flushReadyPanels = () => {
-            while (
-              nextFlushIndex < resultsByIndex.length &&
-              resultsByIndex[nextFlushIndex] !== null
-            ) {
-              const ready = resultsByIndex[nextFlushIndex]!;
+            while (nextFlushIndex < resultsByIndex.length) {
+              const ready = resultsByIndex[nextFlushIndex];
               controller.enqueue(
                 encoder.encode(
                   JSON.stringify({
@@ -991,33 +1050,33 @@ export async function POST(req: NextRequest) {
               await Promise.all(
                 chunk.map(async (p, offset) => {
                   const idx = i + offset;
-                  const translated = await translatePreparedPanelAccurate(
-                    pool,
-                    p.displayImage,
-                    p.geminiBuffer,
-                    p.panelNumber
-                  );
-                  resultsByIndex[idx] = translated;
+                  try {
+                    const translated = await translatePreparedPanelAccurate(
+                      pool,
+                      p.displayImage,
+                      p.geminiBuffer,
+                      p.panelNumber
+                    );
+                    resultsByIndex[idx] = translated;
+                  } catch {
+                    resultsByIndex[idx] = {
+                      panelNumber: p.panelNumber,
+                      image: p.displayImage,
+                      captions: [],
+                      bubbles: [],
+                    };
+                  }
                 })
               );
               flushReadyPanels();
             }
 
-            const finalPanels = resultsByIndex.filter(
-              (x): x is TranslatedPanel => x !== null
-            );
-            const translationSummary = finalPanels
-              .map((p) =>
-                p.captions.length > 0
-                  ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
-                  : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
-              )
-              .join("\n\n");
+            const translationSummary = buildPanelsSummarySafe(resultsByIndex);
 
             chapterCache.set(targetUrl, {
               title: pageTitle,
               nextChapterUrl,
-              panels: finalPanels,
+              panels: resultsByIndex,
               updatedAt: Date.now(),
             });
 
@@ -1030,15 +1089,13 @@ export async function POST(req: NextRequest) {
               )
             );
             controller.close();
-          } catch (streamErr) {
+          } catch {
+            const fallbackSummary = buildPanelsSummarySafe(resultsByIndex);
             controller.enqueue(
               encoder.encode(
                 JSON.stringify({
-                  type: "error",
-                  error:
-                    streamErr instanceof Error
-                      ? streamErr.message
-                      : "حدث خطأ أثناء البث",
+                  type: "done",
+                  translation: fallbackSummary,
                 }) + "\n"
               )
             );
@@ -1060,25 +1117,28 @@ export async function POST(req: NextRequest) {
     for (let i = 0; i < preparedPanels.length; i += CONCURRENCY) {
       const chunk = preparedPanels.slice(i, i + CONCURRENCY);
       const chunkResults = await Promise.all(
-        chunk.map((p) =>
-          translatePreparedPanelAccurate(
-            pool,
-            p.displayImage,
-            p.geminiBuffer,
-            p.panelNumber
-          )
-        )
+        chunk.map(async (p) => {
+          try {
+            return await translatePreparedPanelAccurate(
+              pool,
+              p.displayImage,
+              p.geminiBuffer,
+              p.panelNumber
+            );
+          } catch {
+            return {
+              panelNumber: p.panelNumber,
+              image: p.displayImage,
+              captions: [],
+              bubbles: [],
+            };
+          }
+        })
       );
       translatedPanels.push(...chunkResults);
     }
 
-    const translationSummary = translatedPanels
-      .map((p) =>
-        p.captions.length > 0
-          ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
-          : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
-      )
-      .join("\n\n");
+    const translationSummary = buildPanelsSummarySafe(translatedPanels);
 
     chapterCache.set(targetUrl, {
       title: pageTitle,
@@ -1106,4 +1166,14 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+}
+
+function buildPanelsSummarySafe(panels: TranslatedPanel[]): string {
+  return panels
+    .map((p) =>
+      p.captions.length > 0
+        ? `اللوحة ${p.panelNumber}:\n${p.captions.join("\n")}`
+        : `اللوحة ${p.panelNumber}:\n(بدون حوار)`
+    )
+    .join("\n\n");
 }
