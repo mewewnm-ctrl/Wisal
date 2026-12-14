@@ -5,11 +5,25 @@ import { isIP } from "node:net";
 
 export const runtime = "nodejs";
 
-const BROWSER_HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
-  "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
-};
+const HEADER_PROFILES = [
+  {
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    Accept:
+      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Upgrade-Insecure-Requests": "1",
+  },
+  {
+    "User-Agent":
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+  },
+];
 
 function privateIP(ip: string) {
   if (isIP(ip) === 4) {
@@ -58,44 +72,75 @@ async function checkHost(host: string) {
   }
 }
 
-async function getPage(url: URL): Promise<string> {
+async function fetchWithProfile(
+  targetUrl: URL,
+  headers: Record<string, string>,
+  referer?: string
+): Promise<Response> {
+  let currentUrl = new URL(targetUrl.toString());
+
   for (let i = 0; i < 4; i++) {
-    if (!["http:", "https:"].includes(url.protocol)) {
+    if (!["http:", "https:"].includes(currentUrl.protocol)) {
       throw new Error("الرابط غير صالح.");
     }
 
-    await checkHost(url.hostname);
+    await checkHost(currentUrl.hostname);
 
-    const response = await fetch(url, {
+    const response = await fetch(currentUrl, {
       redirect: "manual",
       signal: AbortSignal.timeout(15000),
       headers: {
-        ...BROWSER_HEADERS,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ...headers,
+        Referer: referer || `${currentUrl.origin}/`,
       },
     });
 
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       if (!location) throw new Error("تعذر فتح الرابط.");
-      url = new URL(location, url);
+      currentUrl = new URL(location, currentUrl);
       continue;
     }
 
-    if (!response.ok) throw new Error(`الموقع لم يسمح بفتح الفصل (${response.status}).`);
-
-    const type = response.headers.get("content-type") || "";
-    if (!type.includes("text/html")) {
-      throw new Error("الرابط ليس صفحة HTML.");
-    }
-
-    const html = await response.text();
-    if (html.length > 5_000_000) throw new Error("الصفحة كبيرة جدًا.");
-
-    return html;
+    return response;
   }
 
   throw new Error("عدد التحويلات أكبر من المسموح.");
+}
+
+async function getPage(url: URL): Promise<string> {
+  let lastStatus: number | null = null;
+
+  for (const profile of HEADER_PROFILES) {
+    try {
+      const response = await fetchWithProfile(url, profile);
+      lastStatus = response.status;
+
+      if (!response.ok) {
+        continue;
+      }
+
+      const type = response.headers.get("content-type") || "";
+      if (!type.includes("text/html") && !type.includes("application/xhtml+xml")) {
+        continue;
+      }
+
+      const html = await response.text();
+      if (html.length > 5_000_000) throw new Error("الصفحة كبيرة جدًا.");
+
+      return html;
+    } catch (err) {
+      if (err instanceof Error && err.message === "الصفحة كبيرة جدًا.") {
+        throw err;
+      }
+    }
+  }
+
+  throw new Error(
+    lastStatus
+      ? `الموقع حجب الطلب أو لم يسمح بفتح الفصل (${lastStatus}).`
+      : "الموقع لم يسمح بفتح الفصل."
+  );
 }
 
 function extractMangaDexChapterId(url: URL): string | null {
@@ -123,7 +168,7 @@ async function findNextMangaDexChapterUrl(
     const res = await fetch(feedUrl, {
       signal: AbortSignal.timeout(12000),
       headers: {
-        ...BROWSER_HEADERS,
+        ...HEADER_PROFILES[0],
         Accept: "application/json",
       },
     });
@@ -165,7 +210,7 @@ async function getMangaDexChapterData(chapterId: string): Promise<{
       {
         signal: AbortSignal.timeout(12000),
         headers: {
-          ...BROWSER_HEADERS,
+          ...HEADER_PROFILES[0],
           Accept: "application/json",
         },
       }
@@ -190,7 +235,7 @@ async function getMangaDexChapterData(chapterId: string): Promise<{
   const atHomeRes = await fetch(`https://api.mangadex.org/at-home/server/${chapterId}`, {
     signal: AbortSignal.timeout(15000),
     headers: {
-      ...BROWSER_HEADERS,
+      ...HEADER_PROFILES[0],
       Accept: "application/json",
     },
   });
@@ -223,18 +268,18 @@ async function getMangaDexChapterData(chapterId: string): Promise<{
   return { title, imageUrls, nextChapterUrl };
 }
 
-function extractImageUrls($: cheerio.CheerioAPI, baseUrl: URL): string[] {
+function pickFromSrcset(srcset?: string): string {
+  if (!srcset) return "";
+  const firstPart = srcset.split(",")[0]?.trim() || "";
+  return firstPart.split(/\s+/)[0]?.trim() || "";
+}
+
+function extractImageUrls($: cheerio.CheerioAPI, html: string, baseUrl: URL): string[] {
   const candidates: string[] = [];
   const seen = new Set<string>();
 
-  $("img").each((_, el) => {
-    const rawSrc =
-      $(el).attr("data-src") ||
-      $(el).attr("data-lazy-src") ||
-      $(el).attr("src") ||
-      "";
-
-    const trimmed = rawSrc.trim();
+  const addCandidate = (raw?: string) => {
+    const trimmed = (raw || "").trim();
     if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("blob:")) return;
 
     try {
@@ -248,6 +293,7 @@ function extractImageUrls($: cheerio.CheerioAPI, baseUrl: URL): string[] {
         lower.includes("icon") ||
         lower.includes("banner") ||
         lower.includes("ads") ||
+        lower.includes("favicon") ||
         lower.endsWith(".svg") ||
         lower.endsWith(".gif")
       ) {
@@ -261,7 +307,28 @@ function extractImageUrls($: cheerio.CheerioAPI, baseUrl: URL): string[] {
     } catch {
       // تجاهل الروابط غير الصالحة
     }
+  };
+
+  $("img").each((_, el) => {
+    addCandidate(
+      $(el).attr("data-src") ||
+        $(el).attr("data-lazy-src") ||
+        $(el).attr("data-original") ||
+        $(el).attr("data-cfsrc") ||
+        pickFromSrcset($(el).attr("srcset")) ||
+        $(el).attr("src")
+    );
   });
+
+  // استخراج روابط الصور المضمنة داخل سكربتات أو بيانات JSON في الصفحة
+  const jsonImageMatches = html.match(
+    /https?:\/\/[^"'\\\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\\\s<>]*)?/gi
+  );
+  if (jsonImageMatches) {
+    for (const matchUrl of jsonImageMatches.slice(0, 20)) {
+      addCandidate(matchUrl);
+    }
+  }
 
   return candidates.slice(0, 8);
 }
@@ -277,7 +344,7 @@ async function fetchImageParts(imageUrls: string[], referer: string) {
       const res = await fetch(parsed, {
         signal: AbortSignal.timeout(12000),
         headers: {
-          ...BROWSER_HEADERS,
+          ...HEADER_PROFILES[0],
           Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
           Referer: referer,
         },
@@ -355,7 +422,7 @@ export async function POST(request: Request) {
         $("title").text().trim() ||
         "الفصل";
 
-      const imageUrls = extractImageUrls($, url);
+      const imageUrls = extractImageUrls($, html, url);
 
       $("script, style, noscript, iframe, nav, footer, header, form").remove();
 
@@ -380,13 +447,13 @@ export async function POST(request: Request) {
       }
 
       hasEnoughText = source.length >= 80;
-      imageParts = !hasEnoughText ? await fetchImageParts(imageUrls, url.href) : [];
+      imageParts = await fetchImageParts(imageUrls, url.href);
 
       if (!hasEnoughText && imageParts.length === 0) {
         return NextResponse.json(
           {
             error:
-              "لم أتمكن من قراءة نص الفصل أو صوره مباشرة من هذا الرابط (قد يكون محميًا أو يعتمد على تحميل خارجي).",
+              "هذا الموقع محمي أو يحمّل محتواه بالكامل عبر جافاسكربت/متصفح، فلم يتمكن السيرفر من استخراج نص أو صور واضحة مباشرة.",
           },
           { status: 422 }
         );
@@ -395,8 +462,13 @@ export async function POST(request: Request) {
 
     const geminiParts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
 
-    if (hasEnoughText) {
+    if (hasEnoughText && imageParts.length === 0) {
       geminiParts.push({ text: source.slice(0, 24000) });
+    } else if (hasEnoughText && imageParts.length > 0) {
+      geminiParts.push({
+        text: `النص المستخرج من الفصل:\n${source.slice(0, 12000)}\n\nاقرأ الحوارات والنصوص الموجودة في الصور المرفقة بالترتيب وادمجها مع النص السابق لترجمة الفصل إلى العربية بسلاسة ووضوح مع الحفاظ على أسماء الشخصيات والضمائر وتسلسل المشاهد. أخرج الترجمة العربية فقط دون أي مقدمات.`,
+      });
+      geminiParts.push(...imageParts);
     } else {
       geminiParts.push({
         text: "اقرأ الحوارات والنصوص الموجودة في صور صفحات الفصل بالترتيب، ثم ترجمها إلى العربية بسلاسة ووضوح كأنها مترجمة احترافيًا مع الحفاظ على أسماء الشخصيات والضمائر وتسلسل المشاهد. أخرج الترجمة العربية فقط دون أي مقدمات.",
@@ -414,7 +486,7 @@ export async function POST(request: Request) {
           systemInstruction: {
             parts: [
               {
-                text: "أنت مترجم مانهوا محترف. ترجم إلى عربية سلسة وواضحة ومناسبة للسياق القصصي، وحافظ على أسماء الشخصيات وضمائرها وترتيب الأحداث دون تلخيص أو شرح إضافي.",
+                text: "أنت مترجم مانهوا محترف. ترجم إلى عربية سلسة وواضحة ومناسبة للسياق القصصي، وحافظ على أسماء الشخصيات وضمائرها وترتيب الأحداث دون تلخيص أو حذف أو شرح إضافي.",
               },
             ],
           },
@@ -422,6 +494,24 @@ export async function POST(request: Request) {
             {
               role: "user",
               parts: geminiParts,
+            },
+          ],
+          safetySettings: [
+            {
+              category: "HARM_CATEGORY_HARASSMENT",
+              threshold: "BLOCK_NONE",
+            },
+            {
+              category: "HARM_CATEGORY_HATE_SPEECH",
+              threshold: "BLOCK_NONE",
+            },
+            {
+              category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+              threshold: "BLOCK_NONE",
+            },
+            {
+              category: "HARM_CATEGORY_DANGEROUS_CONTENT",
+              threshold: "BLOCK_NONE",
             },
           ],
           generationConfig: {
@@ -441,7 +531,18 @@ export async function POST(request: Request) {
       );
     }
 
-    const translatedText = data.candidates?.[0]?.content?.parts
+    const candidate = data.candidates?.[0];
+    if (candidate?.finishReason === "SAFETY") {
+      return NextResponse.json(
+        {
+          error:
+            "تعذر إخراج الترجمة بسبب قيود الأمان التلقائية على هذا المحتوى.",
+        },
+        { status: 422 }
+      );
+    }
+
+    const translatedText = candidate?.content?.parts
       ?.map((part: { text?: string }) => part.text || "")
       .join("\n")
       .trim();
