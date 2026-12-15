@@ -14,7 +14,8 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 4;
 
 const GEMINI_MODELS = [
-  process.env.GEMINI_MODEL || "gemini-2.5-flash",
+  process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+  "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
 ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
 
@@ -485,16 +486,6 @@ async function callOpenAI(
   return result;
 }
 
-function isNonRetryableOpenAIError(message: string): boolean {
-  const lower = message.toLowerCase();
-  return (
-    lower.includes("no credits remaining") ||
-    lower.includes("insufficient_quota") ||
-    lower.includes("exceeded your current quota") ||
-    lower.includes("billing")
-  );
-}
-
 async function callOpenAIPool(
   keys: string[],
   base64: string,
@@ -511,16 +502,14 @@ async function callOpenAIPool(
 
       console.error("[Wisal OpenAI]", lastError);
 
-      if (isNonRetryableOpenAIError(lastError)) {
-        throw new Error(lastError);
-      }
-
       if (
         lastError.toLowerCase().includes("invalid api key") ||
         lastError.includes("Incorrect API key") ||
         lastError.includes("401") ||
         lastError.includes("429") ||
-        lastError.toLowerCase().includes("quota")
+        lastError.toLowerCase().includes("quota") ||
+        lastError.toLowerCase().includes("billing") ||
+        lastError.toLowerCase().includes("no credits remaining")
       ) {
         continue;
       }
@@ -616,6 +605,7 @@ async function callGemini(
           const lowerErr = lastError.toLowerCase();
           if (
             response.status === 404 ||
+            response.status === 400 ||
             lowerErr.includes("no longer available") ||
             lowerErr.includes("not found")
           ) {
@@ -624,7 +614,7 @@ async function callGemini(
 
           if (response.status >= 500) continue;
 
-          if (response.status === 400 || response.status === 403) {
+          if (response.status === 403) {
             break;
           }
 
