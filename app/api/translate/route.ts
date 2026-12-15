@@ -1,13 +1,13 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import sharp from "sharp";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
+export const runtime = "nodejs";
 export const maxDuration = 60;
 
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
-const OPENAI_TIMEOUT_MS = 30000;
+const OPENAI_TIMEOUT_MS = 20000;
 const GEMINI_TIMEOUT_MS = 20000;
 const IMAGE_TIMEOUT_MS = 12000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -16,7 +16,6 @@ const MAX_REDIRECTS = 4;
 const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
 ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
 
 type BgTheme = "light" | "dark";
@@ -335,11 +334,6 @@ async function fetchImageSafely(
   throw new Error("تعذر تحميل صورة اللوحة");
 }
 
-/**
- * الإصلاح الأساسي:
- * إذا وصلتنا صورة من /api/image نفك رابط الصورة الأصلي
- * ونحمّله مباشرة بدل محاولة تحميل خادم وِصال نفسه.
- */
 async function loadPanelImageBase64(
   req: NextRequest,
   imageUrl: string,
@@ -491,6 +485,16 @@ async function callOpenAI(
   return result;
 }
 
+function isNonRetryableOpenAIError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("no credits remaining") ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("exceeded your current quota") ||
+    lower.includes("billing")
+  );
+}
+
 async function callOpenAIPool(
   keys: string[],
   base64: string,
@@ -507,19 +511,16 @@ async function callOpenAIPool(
 
       console.error("[Wisal OpenAI]", lastError);
 
-      // لا نكرر الطلب عند أخطاء انتهاء المهلة أو أخطاء الخادم.
-      if (
-        lastError.toLowerCase().includes("invalid api key") ||
-        lastError.includes("Incorrect API key") ||
-        lastError.includes("401")
-      ) {
-        continue;
+      if (isNonRetryableOpenAIError(lastError)) {
+        throw new Error(lastError);
       }
 
       if (
+        lastError.toLowerCase().includes("invalid api key") ||
+        lastError.includes("Incorrect API key") ||
+        lastError.includes("401") ||
         lastError.includes("429") ||
-        lastError.toLowerCase().includes("quota") ||
-        lastError.toLowerCase().includes("billing")
+        lastError.toLowerCase().includes("quota")
       ) {
         continue;
       }
@@ -598,7 +599,7 @@ async function callGemini(
               .join("\n")
               .trim();
 
-            if (result) return result;
+            if (typeof result === "string") return result;
 
             lastError = "لم يرجع Gemini نتيجة صالحة";
             continue;
@@ -612,11 +613,17 @@ async function callGemini(
             break;
           }
 
-          if (response.status === 404) continue;
+          const lowerErr = lastError.toLowerCase();
+          if (
+            response.status === 404 ||
+            lowerErr.includes("no longer available") ||
+            lowerErr.includes("not found")
+          ) {
+            continue;
+          }
 
           if (response.status >= 500) continue;
 
-          // المفتاح غير صالح أو لا يملك صلاحية.
           if (response.status === 400 || response.status === 403) {
             break;
           }
@@ -638,6 +645,8 @@ async function callGemini(
 
 function parseBubblesFromResponse(raw: string): BubbleItem[] {
   const cleaned = raw.replace(/```json|```/gi, "").trim();
+
+  if (!cleaned || cleaned === "[]") return [];
 
   try {
     const match = cleaned.match(/\[[\s\S]*\]/);
@@ -708,7 +717,6 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
       });
     });
 
-    // نحافظ على مواقع الفقاعات التي حددها النموذج.
     return items;
   } catch (error) {
     console.error("[Wisal JSON Parse Error]", error);
