@@ -7,9 +7,9 @@ export const runtime = "nodejs";
 export const maxDuration = 60;
 
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
-const OPENAI_TIMEOUT_MS = 20000;
-const GEMINI_TIMEOUT_MS = 20000;
-const IMAGE_TIMEOUT_MS = 12000;
+const OPENAI_TIMEOUT_MS = 12000;
+const GEMINI_TIMEOUT_MS = 12000;
+const IMAGE_TIMEOUT_MS = 8000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 4;
 
@@ -387,10 +387,10 @@ async function loadPanelImageBase64(
     })
       .rotate()
       .resize({
-        width: 1024,
+        width: 720,
         withoutEnlargement: true,
       })
-      .jpeg({ quality: 80 })
+      .jpeg({ quality: 72 })
       .toBuffer();
   } catch {
     throw new Error("تعذر معالجة صورة اللوحة");
@@ -401,34 +401,28 @@ async function loadPanelImageBase64(
 
 function createPrompt(context: string): string {
   const contextSection = context
-    ? `\nالسياق السابق من الفصل: "${context.slice(0, 300)}"`
+    ? `\nالسياق السابق من الفصل: "${context.slice(0, 220)}"`
     : "";
 
-  return `أنت مترجم مانهوا محترف ومتخصص في ترجمة القصص المصورة اليابانية والكورية والصينية إلى العربية.
+  return `أنت مترجم مانهوا محترف يكتب بلغة عربية مبسطة وطبيعية ومباشرة، كأنها كُتبت بالعربية أصلاً، وتعيش شعور الشخصية وانفعالها في اللقطة دون ترجمة إنجليزية حرفية أو ركيكة أو تكلّف لغوي.
 
-اقرأ الصورة كاملة واستخرج جميع النصوص الظاهرة فيها، بما يشمل:
+استخرج النصوص الظاهرة في الصورة فقط:
 - الحوارات داخل الفقاعات.
-- النصوص خارج الفقاعات.
-- المؤثرات الصوتية.
-- الأفكار الداخلية للشخصيات.
-- العناوين والعبارات المكتوبة.
+- النصوص الواضحة خارج الفقاعات والأفكار والعناوين.
+- المؤثرات الصوتية الواضحة بصياغة عربية قصيرة ومناسبة للمشهد.
 
-ترجم كل نص إلى عربية فصحى طبيعية وسلسة، مع الحفاظ على المعنى والمشاعر والسياق، وتجنب الترجمة الحرفية الركيكة.
+قواعد الصياغة:
+- اجعل الجملة عربية مبسطة وسلسة ومفهومة من أول قراءة، وابتعد عن الترجمة الحرفية للبنية الإنجليزية.
+- انقل إحساس الشخصية في المشهد (قهر، انكسار، خوف، حزن، سخرية، نداء...) واجعل العبارات المتتابعة متماسكة وطبيعية.
+- إذا لم يوجد أي نص واضح في الصورة، أعد [] فوراً. لا تخترع نصوصاً.
 
-لكل نص:
-1. حدد موقعه الحقيقي في الصورة باستخدام box_2d.
-2. حدد خلفية النص: light أو dark.
-3. أعد الترجمة العربية في arabic.
+لكل نص حدد:
+1. box_2d: [ymin, xmin, ymax, xmax] بقيم من 0 إلى 1000 مطابقة لمكان الفقاعة أو النص الفعلي.
+2. bgTheme: "light" أو "dark".
+3. arabic: الترجمة العربية الطبيعية.
 
-box_2d عبارة عن [ymin, xmin, ymax, xmax] بقيم من 0 إلى 1000.
-يجب أن تعكس الإحداثيات مكان النص الحقيقي وحجمه، لا أن تكون مواقع عشوائية.
-
-أعد JSON فقط، دون أي شرح أو Markdown، بهذه الصيغة:
-
+أعد JSON فقط دون أي شرح أو Markdown:
 [{"box_2d":[100,100,300,400],"bgTheme":"light","arabic":"النص العربي"}]
-
-إذا لم يوجد أي نص واضح، أعد [].
-لا تخترع حوارات غير موجودة في الصورة.
 ${contextSection}`;
 }
 
@@ -447,8 +441,8 @@ async function callOpenAI(
       },
       body: JSON.stringify({
         model: OPENAI_MODEL,
-        temperature: 0.2,
-        max_tokens: 3000,
+        temperature: 0.15,
+        max_tokens: 1400,
         messages: [
           {
             role: "user",
@@ -458,7 +452,7 @@ async function callOpenAI(
                 type: "image_url",
                 image_url: {
                   url: `data:image/jpeg;base64,${base64}`,
-                  detail: "high",
+                  detail: "low",
                 },
               },
             ],
@@ -572,8 +566,8 @@ async function callGemini(
                   },
                 ],
                 generationConfig: {
-                  temperature: 0.2,
-                  maxOutputTokens: 3000,
+                  temperature: 0.15,
+                  maxOutputTokens: 1400,
                 },
               }),
               signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
@@ -758,40 +752,21 @@ export async function POST(req: NextRequest) {
     let rawResult = "";
     let provider = "";
 
-    if (openAIKeys.length > 0) {
+    // نبدأ بـ Gemini أولاً عندما يكون متوفراً لتفادي تأخير مفاتيح OpenAI غير المفعّلة، مع بقاء OpenAI متاحاً عند عدم وجود Gemini
+    if (geminiPool.length > 0) {
       try {
-        rawResult = await callOpenAIPool(
-          openAIKeys,
-          base64,
-          prompt
-        );
-        provider = "openai";
-      } catch (openAIError) {
-        console.error(
-          "[Wisal OpenAI Fallback]",
-          openAIError instanceof Error
-            ? openAIError.message
-            : openAIError
-        );
-
-        if (geminiPool.length === 0) {
-          throw openAIError;
-        }
-
-        rawResult = await callGemini(
-          geminiPool,
-          base64,
-          prompt
-        );
+        rawResult = await callGemini(geminiPool, base64, prompt);
         provider = "gemini";
+      } catch (geminiError) {
+        if (openAIKeys.length === 0) {
+          throw geminiError;
+        }
+        rawResult = await callOpenAIPool(openAIKeys, base64, prompt);
+        provider = "openai";
       }
     } else {
-      rawResult = await callGemini(
-        geminiPool,
-        base64,
-        prompt
-      );
-      provider = "gemini";
+      rawResult = await callOpenAIPool(openAIKeys, base64, prompt);
+      provider = "openai";
     }
 
     const bubbles = parseBubblesFromResponse(rawResult);
