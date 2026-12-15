@@ -16,7 +16,7 @@ const MAX_REDIRECTS = 4;
 const MAX_CONTEXT_LENGTH = 1200;
 
 const GEMINI_MODELS = [
-  process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+  process.env.GEMINI_MODEL || "gemini-2.5-flash",
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
 ].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
@@ -102,7 +102,9 @@ function clampNum(
   fallback: number
 ): number {
   const n = Number(val);
+
   if (!Number.isFinite(n)) return fallback;
+
   return Math.max(min, Math.min(max, n));
 }
 
@@ -114,6 +116,7 @@ function sanitizeArabic(raw: string): string {
     .trim();
 
   if (!cleaned) return "";
+
   if (/^(لا توجد نصوص|no text|none|null)$/i.test(cleaned)) {
     return "";
   }
@@ -144,7 +147,12 @@ function isPrivateIPv4(ip: string): boolean {
 
   if (
     parts.length !== 4 ||
-    parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
+    parts.some(
+      (part) =>
+        !Number.isInteger(part) ||
+        part < 0 ||
+        part > 255
+    )
   ) {
     return true;
   }
@@ -168,7 +176,9 @@ function isPrivateIPv4(ip: string): boolean {
 function isPrivateIP(ip: string): boolean {
   const version = isIP(ip);
 
-  if (version === 4) return isPrivateIPv4(ip);
+  if (version === 4) {
+    return isPrivateIPv4(ip);
+  }
 
   if (version === 6) {
     const normalized = ip.toLowerCase();
@@ -185,7 +195,10 @@ function isPrivateIP(ip: string): boolean {
 
     if (normalized.startsWith("::ffff:")) {
       const mapped = normalized.slice(7);
-      if (isIP(mapped) === 4) return isPrivateIPv4(mapped);
+
+      if (isIP(mapped) === 4) {
+        return isPrivateIPv4(mapped);
+      }
     }
 
     return false;
@@ -248,8 +261,12 @@ async function validateImageUrl(value: string): Promise<URL> {
   return url;
 }
 
-async function readImageWithLimit(response: Response): Promise<Buffer> {
-  const contentLength = Number(response.headers.get("content-length") || 0);
+async function readImageWithLimit(
+  response: Response
+): Promise<Buffer> {
+  const contentLength = Number(
+    response.headers.get("content-length") || 0
+  );
 
   if (contentLength > MAX_IMAGE_BYTES) {
     throw new Error("حجم صورة اللوحة كبير جدًا");
@@ -309,6 +326,7 @@ async function fetchImageSafely(
 
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
+
       await response.body?.cancel();
 
       if (!location || attempt === MAX_REDIRECTS) {
@@ -321,13 +339,17 @@ async function fetchImageSafely(
 
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error(`تعذر تحميل صورة اللوحة (${response.status})`);
+
+      throw new Error(
+        `تعذر تحميل صورة اللوحة (${response.status})`
+      );
     }
 
     const contentType = response.headers.get("content-type") || "";
 
     if (!contentType.toLowerCase().startsWith("image/")) {
       await response.body?.cancel();
+
       throw new Error("الرابط لا يحتوي على صورة صالحة");
     }
 
@@ -375,7 +397,10 @@ async function loadPanelImageBase64(
     throw new Error("رابط صورة اللوحة غير صالح");
   }
 
-  const raw = await fetchImageSafely(resolvedUrl, imageReferer);
+  const raw = await fetchImageSafely(
+    resolvedUrl,
+    imageReferer
+  );
 
   if (raw.length < 1000) {
     throw new Error("صورة اللوحة فارغة أو غير صالحة");
@@ -406,7 +431,10 @@ async function loadPanelImageBase64(
 // ======================================================
 
 function createPrompt(context: string): string {
-  const safeContext = context.trim().slice(0, MAX_CONTEXT_LENGTH);
+  const safeContext = context.trim().slice(
+    0,
+    MAX_CONTEXT_LENGTH
+  );
 
   const contextSection = safeContext
     ? `
@@ -537,7 +565,7 @@ async function callOpenAI(
     {
       method: "POST",
       headers: {
-        Authorization: \`Bearer \${apiKey}\`,
+        Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -548,11 +576,14 @@ async function callOpenAI(
           {
             role: "user",
             content: [
-              { type: "text", text: prompt },
+              {
+                type: "text",
+                text: prompt,
+              },
               {
                 type: "image_url",
                 image_url: {
-                  url: \`data:image/jpeg;base64,\${base64}\`,
+                  url: `data:image/jpeg;base64,${base64}`,
                   detail: "low",
                 },
               },
@@ -568,7 +599,7 @@ async function callOpenAI(
 
   if (!response.ok) {
     throw new Error(
-      data?.error?.message || \`فشل OpenAI (\${response.status})\`
+      data?.error?.message || `فشل OpenAI (${response.status})`
     );
   }
 
@@ -593,7 +624,9 @@ async function callOpenAIPool(
       return await callOpenAI(key, base64, prompt);
     } catch (error) {
       lastError =
-        error instanceof Error ? error.message : "فشل اتصال OpenAI";
+        error instanceof Error
+          ? error.message
+          : "فشل اتصال OpenAI";
 
       console.error("[Wisal OpenAI]", lastError);
 
@@ -625,11 +658,17 @@ async function callGemini(
 
   const sorted = [...pool].sort((a, b) => {
     const now = Date.now();
+
     const aAvailable = a.cooldownUntil <= now;
     const bAvailable = b.cooldownUntil <= now;
 
-    if (aAvailable !== bAvailable) return aAvailable ? -1 : 1;
-    if (a.inFlight !== b.inFlight) return a.inFlight - b.inFlight;
+    if (aAvailable !== bAvailable) {
+      return aAvailable ? -1 : 1;
+    }
+
+    if (a.inFlight !== b.inFlight) {
+      return a.inFlight - b.inFlight;
+    }
 
     return a.cooldownUntil - b.cooldownUntil;
   });
@@ -637,7 +676,9 @@ async function callGemini(
   let lastError = "فشلت ترجمة Gemini";
 
   for (const assistant of sorted) {
-    if (assistant.cooldownUntil > Date.now()) continue;
+    if (assistant.cooldownUntil > Date.now()) {
+      continue;
+    }
 
     assistant.inFlight++;
 
@@ -645,7 +686,7 @@ async function callGemini(
       for (const model of GEMINI_MODELS) {
         try {
           const response = await fetch(
-            \`https://generativelanguage.googleapis.com/v1beta/models/\${model}:generateContent?key=\${assistant.apiKey}\`,
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${assistant.apiKey}`,
             {
               method: "POST",
               headers: {
@@ -662,7 +703,9 @@ async function callGemini(
                           data: base64,
                         },
                       },
-                      { text: prompt },
+                      {
+                        text: prompt,
+                      },
                     ],
                   },
                 ],
@@ -692,7 +735,7 @@ async function callGemini(
           }
 
           lastError =
-            data?.error?.message || \`Gemini \${response.status}\`;
+            data?.error?.message || `Gemini ${response.status}`;
 
           if (response.status === 429) {
             assistant.cooldownUntil = Date.now() + 30000;
@@ -710,7 +753,9 @@ async function callGemini(
             continue;
           }
 
-          if (response.status >= 500) continue;
+          if (response.status >= 500) {
+            continue;
+          }
 
           if (response.status === 403) {
             break;
@@ -719,12 +764,18 @@ async function callGemini(
           throw new Error(lastError);
         } catch (error) {
           lastError =
-            error instanceof Error ? error.message : "فشل اتصال Gemini";
+            error instanceof Error
+              ? error.message
+              : "فشل اتصال Gemini";
+
           continue;
         }
       }
     } finally {
-      assistant.inFlight = Math.max(0, assistant.inFlight - 1);
+      assistant.inFlight = Math.max(
+        0,
+        assistant.inFlight - 1
+      );
     }
   }
 
@@ -732,23 +783,33 @@ async function callGemini(
 }
 
 function parseBubblesFromResponse(raw: string): BubbleItem[] {
-  const cleaned = raw.replace(/```json|```/gi, "").trim();
+  const cleaned = raw
+    .replace(/```json|```/gi, "")
+    .trim();
 
-  if (!cleaned || cleaned === "[]") return [];
+  if (!cleaned || cleaned === "[]") {
+    return [];
+  }
 
   try {
     const match = cleaned.match(/\[[\s\S]*\]/);
 
-    if (!match) return [];
+    if (!match) {
+      return [];
+    }
 
     const parsed: unknown = JSON.parse(match[0]);
 
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
 
     const items: BubbleItem[] = [];
 
     parsed.forEach((entry: unknown, idx: number) => {
-      if (!entry || typeof entry !== "object") return;
+      if (!entry || typeof entry !== "object") {
+        return;
+      }
 
       const obj = entry as Record<string, unknown>;
 
@@ -763,7 +824,9 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
 
       const arabic = sanitizeArabic(rawText);
 
-      if (!arabic) return;
+      if (!arabic) {
+        return;
+      }
 
       let xPct = 50;
       let yPct = Math.min(90, 15 + idx * 17);
@@ -785,16 +848,62 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
           ymax > ymin &&
           xmax > xmin
         ) {
-          xPct = clampNum((xmin + xmax) / 20, 5, 95, 50);
-          yPct = clampNum((ymin + ymax) / 20, 5, 95, yPct);
-          widthPct = clampNum((xmax - xmin) / 10, 12, 90, 36);
-          heightPct = clampNum((ymax - ymin) / 10, 5, 35, 11);
+          xPct = clampNum(
+            (xmin + xmax) / 20,
+            5,
+            95,
+            50
+          );
+
+          yPct = clampNum(
+            (ymin + ymax) / 20,
+            5,
+            95,
+            yPct
+          );
+
+          widthPct = clampNum(
+            (xmax - xmin) / 10,
+            12,
+            90,
+            36
+          );
+
+          heightPct = clampNum(
+            (ymax - ymin) / 10,
+            5,
+            35,
+            11
+          );
         }
       } else {
-        xPct = clampNum(obj.xPct ?? obj.x, 5, 95, 50);
-        yPct = clampNum(obj.yPct ?? obj.y, 5, 95, yPct);
-        widthPct = clampNum(obj.widthPct ?? obj.w, 12, 90, 36);
-        heightPct = clampNum(obj.heightPct ?? obj.h, 5, 35, 11);
+        xPct = clampNum(
+          obj.xPct ?? obj.x,
+          5,
+          95,
+          50
+        );
+
+        yPct = clampNum(
+          obj.yPct ?? obj.y,
+          5,
+          95,
+          yPct
+        );
+
+        widthPct = clampNum(
+          obj.widthPct ?? obj.w,
+          12,
+          90,
+          36
+        );
+
+        heightPct = clampNum(
+          obj.heightPct ?? obj.h,
+          5,
+          35,
+          11
+        );
       }
 
       items.push({
@@ -803,7 +912,10 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
         widthPct: Number(widthPct.toFixed(1)),
         heightPct: Number(heightPct.toFixed(1)),
         bgTheme: normalizeBgTheme(
-          obj.bgTheme ?? obj.theme ?? obj.background ?? obj.bg
+          obj.bgTheme ??
+          obj.theme ??
+          obj.background ??
+          obj.bg
         ),
         arabic,
       });
@@ -821,12 +933,15 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
 
     const imageUrl =
-      typeof body?.imageUrl === "string" ? body.imageUrl.trim() : "";
+      typeof body?.imageUrl === "string"
+        ? body.imageUrl.trim()
+        : "";
 
     const sourceUrl =
-      typeof body?.sourceUrl === "string" ? body.sourceUrl.trim() : "";
+      typeof body?.sourceUrl === "string"
+        ? body.sourceUrl.trim()
+        : "";
 
-    // استقبال السياق حتى 1200 حرف بدلاً من 220 حرفاً
     const context =
       typeof body?.context === "string"
         ? body.context.trim().slice(0, MAX_CONTEXT_LENGTH)
@@ -866,7 +981,12 @@ export async function POST(req: NextRequest) {
     // Gemini أولاً، ثم OpenAI عند فشل Gemini
     if (geminiPool.length > 0) {
       try {
-        rawResult = await callGemini(geminiPool, base64, prompt);
+        rawResult = await callGemini(
+          geminiPool,
+          base64,
+          prompt
+        );
+
         provider = "gemini";
       } catch (geminiError) {
         console.error(
