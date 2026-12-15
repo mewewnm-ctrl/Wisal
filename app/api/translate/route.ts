@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import sharp from "sharp";
 import { lookup } from "node:dns/promises";
@@ -12,6 +13,7 @@ const GEMINI_TIMEOUT_MS = 12000;
 const IMAGE_TIMEOUT_MS = 8000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 4;
+const MAX_CONTEXT_LENGTH = 1200;
 
 const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
@@ -399,31 +401,130 @@ async function loadPanelImageBase64(
   return resized.toString("base64");
 }
 
+// ======================================================
+// WISAL SMART CONTEXTUAL TRANSLATION PROMPT
+// ======================================================
+
 function createPrompt(context: string): string {
-  const contextSection = context
-    ? `\nالسياق السابق من الفصل: "${context.slice(0, 220)}"`
-    : "";
+  const safeContext = context.trim().slice(0, MAX_CONTEXT_LENGTH);
 
-  return `أنت مترجم مانهوا محترف يكتب بلغة عربية مبسطة وطبيعية ومباشرة، كأنها كُتبت بالعربية أصلاً، وتعيش شعور الشخصية وانفعالها في اللقطة دون ترجمة إنجليزية حرفية أو ركيكة أو تكلّف لغوي.
+  const contextSection = safeContext
+    ? `
+السياق السابق من الفصل:
+"${safeContext}"
 
-استخرج النصوص الظاهرة في الصورة فقط:
-- الحوارات داخل الفقاعات.
-- النصوص الواضحة خارج الفقاعات والأفكار والعناوين.
-- المؤثرات الصوتية الواضحة بصياغة عربية قصيرة ومناسبة للمشهد.
+استفد من السياق السابق في:
+- فهم الشخصيات المتحدثة.
+- ربط الحوار الحالي بالحوار السابق.
+- المحافظة على الأسماء والضمائر.
+- فهم العلاقات والانفعالات.
+- تجنب تغيير ترجمة المصطلحات المتكررة دون سبب.
+`
+    : `
+لا يتوفر سياق سابق.
+اعتمد على الصورة الحالية فقط، ولا تخترع أسماء أو علاقات أو أحداثًا.
+`;
 
-قواعد الصياغة:
-- اجعل الجملة عربية مبسطة وسلسة ومفهومة من أول قراءة، وابتعد عن الترجمة الحرفية للبنية الإنجليزية.
-- انقل إحساس الشخصية في المشهد (قهر، انكسار، خوف، حزن، سخرية، نداء...) واجعل العبارات المتتابعة متماسكة وطبيعية.
-- إذا لم يوجد أي نص واضح في الصورة، أعد [] فوراً. لا تخترع نصوصاً.
+  return `أنت مترجم مانهوا محترف ومحرر حوارات عربي، تعمل على ترجمة المانهوا من الإنجليزية إلى العربية بجودة تحريرية عالية.
 
-لكل نص حدد:
-1. box_2d: [ymin, xmin, ymax, xmax] بقيم من 0 إلى 1000 مطابقة لمكان الفقاعة أو النص الفعلي.
-2. bgTheme: "light" أو "dark".
-3. arabic: الترجمة العربية الطبيعية.
+مهمتك:
+قراءة الصورة كاملة، وفهم المشهد والحوار، واستخراج كل النصوص الظاهرة وترجمتها إلى عربية طبيعية.
 
-أعد JSON فقط دون أي شرح أو Markdown:
-[{"box_2d":[100,100,300,400],"bgTheme":"light","arabic":"النص العربي"}]
-${contextSection}`;
+━━━━━━━━━━━━━━━━━━
+1. فهم المشهد والشخصيات
+━━━━━━━━━━━━━━━━━━
+- اقرأ جميع النصوص والفقاعات قبل البدء بالترجمة.
+- افهم تسلسل الحوار وعلاقة الجمل ببعضها.
+- ميّز بين المتحدثين عندما تسمح الصورة والسياقات بذلك.
+- انتبه إلى جنس الشخصية عند استخدام الضمائر.
+- لا تفترض جنس الشخصية أو اسمها دون دليل.
+- حافظ على اتساق الأسماء والمصطلحات داخل السياق المتاح.
+- لا تخلط بين الحوار والتفكير الداخلي والسرد.
+
+━━━━━━━━━━━━━━━━━━
+2. جودة الترجمة العربية
+━━━━━━━━━━━━━━━━━━
+- استخدم عربية فصحى حديثة وسلسة.
+- اجعل الحوار طبيعيًا وكأنه كُتب بالعربية أصلًا.
+- تجنب الترجمة الحرفية وترتيب الجمل الإنجليزي.
+- انقل المعنى المقصود وليس الكلمات منفردة.
+- حافظ على نبرة كل شخصية وطريقة حديثها.
+- انقل الغضب والخوف والحزن والسخرية والارتباك والدهشة بدقة.
+- استخدم ضمائر صحيحة ومتناسقة.
+- لا تضف تفسيرات أو معلومات غير موجودة.
+- لا تحذف أي جزء واضح من الحوار.
+- لا تجعل كل الشخصيات تتحدث بالأسلوب نفسه.
+- اجعل العبارات قصيرة بما يناسب مساحة الفقاعة دون الإخلال بالمعنى.
+
+━━━━━━━━━━━━━━━━━━
+3. استخراج النصوص
+━━━━━━━━━━━━━━━━━━
+استخرج جميع النصوص المقروءة بوضوح، ومنها:
+- فقاعات الحوار.
+- فقاعات التفكير الداخلي.
+- مربعات السرد والتعليق.
+- العناوين والنصوص الجانبية.
+- المؤثرات الصوتية الواضحة.
+
+قواعد الاستخراج:
+- لا تخترع نصًا غير موجود.
+- لا تكرر الفقاعة نفسها.
+- لا تدمج فقاعات مستقلة.
+- لا تتجاهل النصوص الصغيرة إذا كانت مقروءة.
+- حافظ على ترتيب ظهور النصوص في الصورة.
+- إذا لم يوجد نص واضح، أعد مصفوفة فارغة [].
+
+━━━━━━━━━━━━━━━━━━
+4. تحديد مواقع الفقاعات
+━━━━━━━━━━━━━━━━━━
+لكل نص مستخرج:
+- حدد حدود الفقاعة أو مساحة النص الفعلية.
+- استخدم box_2d بالترتيب:
+  [ymin, xmin, ymax, xmax]
+- جميع القيم يجب أن تكون بين 0 و1000.
+- لا تستخدم إحداثيات عشوائية أو متكررة.
+- لا تجعل صندوق النص أكبر بكثير من مساحة الفقاعة.
+- حدد لون الخلفية:
+  "light" للخلفيات الفاتحة.
+  "dark" للخلفيات الداكنة.
+
+━━━━━━━━━━━━━━━━━━
+5. اتساق السياق
+━━━━━━━━━━━━━━━━━━
+${contextSection}
+
+لا تتعامل مع كل فقاعة باعتبارها جملة مستقلة.
+افهم الحوار كاملًا أولًا، ثم ترجم الفقاعات مع مراعاة ارتباطها ببعضها.
+
+━━━━━━━━━━━━━━━━━━
+6. التحقق قبل الإخراج
+━━━━━━━━━━━━━━━━━━
+قبل إخراج النتيجة:
+- تأكد أن كل نص عربي يقابل نصًا موجودًا بالصورة.
+- راجع سلامة اللغة والضمائر.
+- تأكد من عدم تكرار الفقاعات.
+- تأكد من صحة ترتيب الإحداثيات.
+- تأكد من أن الترجمة تنقل المعنى الأصلي.
+- لا تضع أي نص غير واضح أو متخيل.
+
+━━━━━━━━━━━━━━━━━━
+7. صيغة الإخراج الإلزامية
+━━━━━━━━━━━━━━━━━━
+أعد JSON صالحًا فقط، دون Markdown أو شرح أو مقدمة.
+
+استخدم هذا الشكل:
+[
+  {
+    "box_2d": [100, 100, 300, 400],
+    "bgTheme": "light",
+    "arabic": "الترجمة العربية الطبيعية"
+  }
+]
+
+إذا لم يوجد نص واضح:
+[]
+
+لا تضف أي مفاتيح أخرى إلى JSON.`;
 }
 
 async function callOpenAI(
@@ -436,7 +537,7 @@ async function callOpenAI(
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: \`Bearer \${apiKey}\`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -451,7 +552,7 @@ async function callOpenAI(
               {
                 type: "image_url",
                 image_url: {
-                  url: `data:image/jpeg;base64,${base64}`,
+                  url: \`data:image/jpeg;base64,\${base64}\`,
                   detail: "low",
                 },
               },
@@ -467,7 +568,7 @@ async function callOpenAI(
 
   if (!response.ok) {
     throw new Error(
-      data?.error?.message || `فشل OpenAI (${response.status})`
+      data?.error?.message || \`فشل OpenAI (\${response.status})\`
     );
   }
 
@@ -544,7 +645,7 @@ async function callGemini(
       for (const model of GEMINI_MODELS) {
         try {
           const response = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${assistant.apiKey}`,
+            \`https://generativelanguage.googleapis.com/v1beta/models/\${model}:generateContent?key=\${assistant.apiKey}\`,
             {
               method: "POST",
               headers: {
@@ -582,14 +683,16 @@ async function callGemini(
               .join("\n")
               .trim();
 
-            if (typeof result === "string") return result;
+            if (typeof result === "string" && result.length > 0) {
+              return result;
+            }
 
             lastError = "لم يرجع Gemini نتيجة صالحة";
             continue;
           }
 
           lastError =
-            data?.error?.message || `Gemini ${response.status}`;
+            data?.error?.message || \`Gemini \${response.status}\`;
 
           if (response.status === 429) {
             assistant.cooldownUntil = Date.now() + 30000;
@@ -597,6 +700,7 @@ async function callGemini(
           }
 
           const lowerErr = lastError.toLowerCase();
+
           if (
             response.status === 404 ||
             response.status === 400 ||
@@ -674,6 +778,10 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
 
         if (
           [ymin, xmin, ymax, xmax].every(Number.isFinite) &&
+          ymin >= 0 &&
+          xmin >= 0 &&
+          ymax <= 1000 &&
+          xmax <= 1000 &&
           ymax > ymin &&
           xmax > xmin
         ) {
@@ -718,8 +826,11 @@ export async function POST(req: NextRequest) {
     const sourceUrl =
       typeof body?.sourceUrl === "string" ? body.sourceUrl.trim() : "";
 
+    // استقبال السياق حتى 1200 حرف بدلاً من 220 حرفاً
     const context =
-      typeof body?.context === "string" ? body.context.trim() : "";
+      typeof body?.context === "string"
+        ? body.context.trim().slice(0, MAX_CONTEXT_LENGTH)
+        : "";
 
     if (!imageUrl) {
       return NextResponse.json(
@@ -752,20 +863,38 @@ export async function POST(req: NextRequest) {
     let rawResult = "";
     let provider = "";
 
-    // نبدأ بـ Gemini أولاً عندما يكون متوفراً لتفادي تأخير مفاتيح OpenAI غير المفعّلة، مع بقاء OpenAI متاحاً عند عدم وجود Gemini
+    // Gemini أولاً، ثم OpenAI عند فشل Gemini
     if (geminiPool.length > 0) {
       try {
         rawResult = await callGemini(geminiPool, base64, prompt);
         provider = "gemini";
       } catch (geminiError) {
+        console.error(
+          "[Wisal Gemini Fallback]",
+          geminiError instanceof Error
+            ? geminiError.message
+            : geminiError
+        );
+
         if (openAIKeys.length === 0) {
           throw geminiError;
         }
-        rawResult = await callOpenAIPool(openAIKeys, base64, prompt);
+
+        rawResult = await callOpenAIPool(
+          openAIKeys,
+          base64,
+          prompt
+        );
+
         provider = "openai";
       }
     } else {
-      rawResult = await callOpenAIPool(openAIKeys, base64, prompt);
+      rawResult = await callOpenAIPool(
+        openAIKeys,
+        base64,
+        prompt
+      );
+
       provider = "openai";
     }
 
