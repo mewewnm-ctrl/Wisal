@@ -178,8 +178,8 @@ export default function WisalReaderPage() {
   const panelsRef = useRef<PanelState[]>([]);
   panelsRef.current = panels;
 
-  const panelElementsRef = useRef>(new Map());
-  const queuedSetRef = useRef<Set<number>>(new Set());
+  const panelElementsRef = useRef(new Map<number, HTMLDivElement>());
+  const queuedSetRef = useRef(new Set<number>());
   const queueRef = useRef<number[]>([]);
   const isProcessingQueueRef = useRef(false);
   const sessionTokenRef = useRef(0);
@@ -349,7 +349,10 @@ export default function WisalReaderPage() {
       for (const num of panelNumbers) {
         const target = panelsRef.current.find((p) => p.panelNumber === num);
         if (!target) continue;
-        if (!forceRetry && (target.status === "done" || target.status === "translating")) {
+        if (
+          !forceRetry &&
+          (target.status === "done" || target.status === "translating")
+        ) {
           continue;
         }
         if (queuedSetRef.current.has(num)) continue;
@@ -451,7 +454,9 @@ export default function WisalReaderPage() {
       }
 
       const imgs: string[] = Array.isArray(data.images)
-        ? data.images.filter((u: unknown): u is string => typeof u === "string" && u.length > 0)
+        ? data.images.filter(
+            (u: unknown): u is string => typeof u === "string" && u.length > 0
+          )
         : [];
 
       if (imgs.length === 0) {
@@ -476,7 +481,9 @@ export default function WisalReaderPage() {
           ? data.sourceDomain
           : extractDomainSafe(resolvedSource)
       );
-      setChapterTitle(typeof data.title === "string" && data.title ? data.title : "الفصل");
+      setChapterTitle(
+        typeof data.title === "string" && data.title ? data.title : "الفصل"
+      );
       setPanels(initialPanels);
       panelsRef.current = initialPanels;
       setNextUrl(
@@ -660,7 +667,9 @@ export default function WisalReaderPage() {
                   }`}
                 >
                   <Play size={14} />
-                  {autoTranslate ? "الترجمة التلقائية: مفعلة" : "الترجمة التلقائية: متوقفة"}
+                  {autoTranslate
+                    ? "الترجمة التلقائية: مفعلة"
+                    : "الترجمة التلقائية: متوقفة"}
                 </button>
 
                 <button
@@ -723,7 +732,10 @@ export default function WisalReaderPage() {
 
                       {panel.status === "translating" && (
                         <div className="pointer-events-none absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#121018]/90 px-3 py-1 text-[11px] font-medium text-purple-200 shadow-md">
-                          <Loader2 size={12} className="animate-spin text-purple-300" />
+                          <Loader2
+                            size={12}
+                            className="animate-spin text-purple-300"
+                          />
                           جارٍ الترجمة...
                         </div>
                       )}
@@ -753,8 +765,14 @@ export default function WisalReaderPage() {
                                 style={{
                                   left: `${bubble.xPct}%`,
                                   top: `${bubble.yPct}%`,
-                                  minWidth: `${Math.min(76, Math.max(18, bubble.widthPct))}%`,
-                                  minHeight: `${Math.min(28, Math.max(6, bubble.heightPct))}%`,
+                                  minWidth: `${Math.min(
+                                    76,
+                                    Math.max(18, bubble.widthPct)
+                                  )}%`,
+                                  minHeight: `${Math.min(
+                                    28,
+                                    Math.max(6, bubble.heightPct)
+                                  )}%`,
                                   transform: "translate(-50%, -50%)",
                                 }}
                                 className={`absolute flex max-w-[84%] items-center justify-center rounded-2xl px-3 py-1.5 text-center text-xs font-extrabold leading-snug sm:text-sm ${
