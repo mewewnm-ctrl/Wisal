@@ -205,13 +205,13 @@ export default function WisalReaderPage() {
 
       if (nextPanelNumber === undefined) return;
 
-      const hasIncompletePrevious = panelsRef.current.some(
+      const hasBlockingPrevious = panelsRef.current.some(
         (panel) =>
           panel.panelNumber < nextPanelNumber &&
-          panel.status !== "done"
+          panel.status === "translating"
       );
 
-      if (hasIncompletePrevious) return;
+      if (hasBlockingPrevious) return;
 
       const panelNumber = queueRef.current.shift();
 
@@ -429,7 +429,6 @@ export default function WisalReaderPage() {
 
       void prioritize;
 
-      const maxRequested = Math.max(...requested);
       const requestedSet = new Set(requested);
 
       if (forceRetry) {
@@ -450,7 +449,7 @@ export default function WisalReaderPage() {
 
       let added = false;
 
-      for (let number = 1; number <= maxRequested; number++) {
+      for (const number of requested) {
         const target = panelsRef.current.find(
           (panel) => panel.panelNumber === number
         );
@@ -507,20 +506,20 @@ export default function WisalReaderPage() {
 
           if (Number.isFinite(panelNumber) && panelNumber > 0) {
             visibleNums.push(panelNumber);
-            aheadNums.push(panelNumber + 1, panelNumber + 2);
+            aheadNums.push(panelNumber + 1);
           }
-        }
-
-        if (aheadNums.length > 0) {
-          enqueuePanels(aheadNums, false, false);
         }
 
         if (visibleNums.length > 0) {
           enqueuePanels(visibleNums, false, true);
         }
+
+        if (aheadNums.length > 0) {
+          enqueuePanels(aheadNums, false, false);
+        }
       },
       {
-        rootMargin: "320px 0px 420px 0px",
+        rootMargin: "200px 0px 260px 0px",
         threshold: 0.05,
       }
     );
@@ -641,7 +640,7 @@ export default function WisalReaderPage() {
       setChapterReady(true);
 
       if (autoTranslate) {
-        const firstBatch = [1, 2, 3].filter(
+        const firstBatch = [1, 2].filter(
           (number) => number <= initialPanels.length
         );
 
@@ -979,7 +978,7 @@ export default function WisalReaderPage() {
                               panel.status === "idle" ||
                               panel.status === "error"
                           )
-                          .slice(0, 4)
+                          .slice(0, 3)
                           .map((panel) => panel.panelNumber);
 
                         enqueuePanels(pending, false, true);
@@ -1031,7 +1030,6 @@ export default function WisalReaderPage() {
                 </div>
               </div>
 
-              {/* شريط تقدم ناعم لحالة ترجمة الفصل */}
               <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                 <div
                   style={{ width: `${stats.progressPct}%` }}
