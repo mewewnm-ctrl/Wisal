@@ -687,26 +687,29 @@ export default function WisalReaderPage() {
                         >
                           {panel.bubbles.map((bubble, bIdx) => {
                             const dark = isDarkBg(bubble.bgTheme);
+                            const boxWidth = Math.min(
+                              84,
+                              Math.max(16, bubble.widthPct * 1.18)
+                            );
+                            const boxHeight = Math.min(
+                              36,
+                              Math.max(7, bubble.heightPct * 1.18)
+                            );
+
                             return (
                               <div
                                 key={`${panel.panelNumber}-${bIdx}`}
                                 style={{
                                   left: `${bubble.xPct}%`,
                                   top: `${bubble.yPct}%`,
-                                  minWidth: `${Math.min(
-                                    76,
-                                    Math.max(18, bubble.widthPct)
-                                  )}%`,
-                                  minHeight: `${Math.min(
-                                    28,
-                                    Math.max(6, bubble.heightPct)
-                                  )}%`,
+                                  width: `${boxWidth}%`,
+                                  minHeight: `${boxHeight}%`,
                                   transform: "translate(-50%, -50%)",
                                 }}
-                                className={`absolute flex max-w-[84%] items-center justify-center rounded-2xl px-3 py-1.5 text-center text-xs font-extrabold leading-snug sm:text-sm ${
+                                className={`absolute flex max-w-[88%] items-center justify-center rounded-2xl px-2.5 py-1 text-center text-xs font-extrabold leading-snug sm:text-sm ${
                                   dark
-                                    ? "border border-white/15 bg-[#111017]/95 text-white shadow-[0_4px_14px_rgba(0,0,0,0.55)]"
-                                    : "border border-black/10 bg-white/95 text-[#14121c] shadow-[0_4px_14px_rgba(0,0,0,0.25)]"
+                                    ? "bg-[#121018] text-white shadow-[0_2px_10px_rgba(0,0,0,0.65)]"
+                                    : "bg-white text-[#14121c] shadow-[0_2px_10px_rgba(0,0,0,0.28)]"
                                 }`}
                               >
                                 {bubble.arabic}
