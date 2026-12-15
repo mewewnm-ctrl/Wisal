@@ -18,6 +18,7 @@ USE_GPU = os.getenv("USE_GPU", "auto").lower() in ("1", "true", "yes") or (
     os.getenv("USE_GPU", "auto").lower() == "auto" and torch.cuda.is_available()
 )
 DEVICE = torch.device("cuda" if USE_GPU else "cpu")
+MAX_IMAGE_WIDTH = int(os.getenv("MAX_IMAGE_WIDTH", "1000"))
 
 # خط عربي يدعم HarfBuzz/FreeType بشكل سليم (ضع خطاً مثل NotoNaskhArabic أو Cairo في vision-service/fonts/)
 FONT_PATH = os.getenv("ARABIC_FONT_PATH", "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf")
@@ -38,7 +39,7 @@ except Exception as exc:
 from paddleocr import PaddleOCR  # type: ignore
 
 ocr_engine = PaddleOCR(
-    use_angle_cls=True,
+    use_angle_cls=False,
     lang="en",
     use_gpu=USE_GPU,
     show_log=False,
@@ -94,7 +95,16 @@ class RenderResponse(BaseModel):
     inpaint_used: str
 
 
-def fetch_image_cv(image_url: str, referer: Optional[str] = None) -> np.ndarray:
+def resize_bgr_if_needed(bgr: np.ndarray, max_width: int = MAX_IMAGE_WIDTH) -> np.ndarray:
+    h, w, _ = bgr.shape
+    if max_width > 0 and w > max_width:
+        scale = max_width / float(w)
+        new_h = max(1, int(round(h * scale)))
+        return cv2.resize(bgr, (max_width, new_h), interpolation=cv2.INTER_AREA)
+    return bgr
+
+
+def fetch_image_cv(image_url: str, referer: Optional[str] = None, max_width: int = MAX_IMAGE_WIDTH) -> np.ndarray:
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15",
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
@@ -110,7 +120,7 @@ def fetch_image_cv(image_url: str, referer: Optional[str] = None) -> np.ndarray:
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         raise HTTPException(status_code=400, detail="صورة غير صالحة")
-    return img
+    return resize_bgr_if_needed(img, max_width=max_width)
 
 
 def estimate_bg_theme(bgr: np.ndarray, box: List[int]) -> Literal["light", "dark"]:
@@ -136,26 +146,7 @@ def estimate_bg_theme(bgr: np.ndarray, box: List[int]) -> Literal["light", "dark
 
 def detect_text_regions(bgr: np.ndarray) -> List[DetectedBox]:
     h, w, _ = bgr.shape
-    candidate_boxes: List[List[int]] = []
-
-    if craft_net is not None:
-        try:
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            pred = craft_net.detect_text(rgb)
-            polys = pred.get("boxes") or []
-            for poly in polys:
-                pts = np.array(poly, dtype=np.float32)
-                if pts.size >= 8:
-                    x1 = int(max(0, np.floor(np.min(pts[:, 0]))))
-                    y1 = int(max(0, np.floor(np.min(pts[:, 1]))))
-                    x2 = int(min(w, np.ceil(np.max(pts[:, 0]))))
-                    y2 = int(min(h, np.ceil(np.max(pts[:, 1]))))
-                    if (x2 - x1) >= 8 and (y2 - y1) >= 8:
-                        candidate_boxes.append([x1, y1, x2, y2])
-        except Exception as exc:
-            print(f"[Wisal Vision] CRAFT detection error: {exc}")
-
-    ocr_result = ocr_engine.ocr(bgr, cls=True)
+    ocr_result = ocr_engine.ocr(bgr, cls=False)
     regions: List[DetectedBox] = []
     idx = 0
 
@@ -187,39 +178,6 @@ def detect_text_regions(bgr: np.ndarray) -> List[DetectedBox]:
                     bg_theme=estimate_bg_theme(bgr, [x1, y1, x2, y2]),
                 )
             )
-
-    for cbox in candidate_boxes:
-        cx1, cy1, cx2, cy2 = cbox
-        overlaps = False
-        for r in regions:
-            rx1, ry1, rx2, ry2 = r.box
-            ix1, iy1 = max(cx1, rx1), max(cy1, ry1)
-            ix2, iy2 = min(cx2, rx2), min(cy2, ry2)
-            if ix2 > ix1 and iy2 > iy1:
-                inter = (ix2 - ix1) * (iy2 - iy1)
-                area = max(1, (cx2 - cx1) * (cy2 - cy1))
-                if inter / area > 0.35:
-                    overlaps = True
-                    break
-        if not overlaps:
-            crop = bgr[cy1:cy2, cx1:cx2]
-            sub = ocr_engine.ocr(crop, cls=True)
-            sub_lines = sub[0] if sub and isinstance(sub[0], list) else []
-            extracted = " ".join(
-                str(item[1][0]).strip()
-                for item in sub_lines
-                if item and len(item) >= 2 and item[1] and item[1][0]
-            ).strip()
-            if extracted:
-                idx += 1
-                regions.append(
-                    DetectedBox(
-                        id=idx,
-                        box=[cx1, cy1, cx2, cy2],
-                        text=extracted,
-                        bg_theme=estimate_bg_theme(bgr, [cx1, cy1, cx2, cy2]),
-                    )
-                )
 
     return regions
 
