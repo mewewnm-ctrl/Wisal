@@ -335,18 +335,50 @@ async function fetchImageSafely(
   throw new Error("تعذر تحميل صورة اللوحة");
 }
 
+/**
+ * الإصلاح الأساسي:
+ * إذا وصلتنا صورة من /api/image نفك رابط الصورة الأصلي
+ * ونحمّله مباشرة بدل محاولة تحميل خادم وِصال نفسه.
+ */
 async function loadPanelImageBase64(
   req: NextRequest,
   imageUrl: string,
   sourceUrl?: string
 ): Promise<string> {
   let resolvedUrl = imageUrl;
+  let imageReferer = sourceUrl;
 
-  if (imageUrl.startsWith("/")) {
-    resolvedUrl = new URL(imageUrl, req.nextUrl.origin).toString();
+  try {
+    const parsed = new URL(imageUrl, req.nextUrl.origin);
+
+    if (
+      parsed.origin === req.nextUrl.origin &&
+      parsed.pathname === "/api/image"
+    ) {
+      const originalUrl = parsed.searchParams.get("url");
+      const originalReferer = parsed.searchParams.get("ref");
+
+      if (!originalUrl) {
+        throw new Error("رابط صورة اللوحة غير صالح");
+      }
+
+      resolvedUrl = originalUrl;
+      imageReferer = originalReferer || sourceUrl;
+    } else {
+      resolvedUrl = parsed.toString();
+    }
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "رابط صورة اللوحة غير صالح"
+    ) {
+      throw error;
+    }
+
+    throw new Error("رابط صورة اللوحة غير صالح");
   }
 
-  const raw = await fetchImageSafely(resolvedUrl, sourceUrl);
+  const raw = await fetchImageSafely(resolvedUrl, imageReferer);
 
   if (raw.length < 1000) {
     throw new Error("صورة اللوحة فارغة أو غير صالحة");
