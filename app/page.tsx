@@ -12,6 +12,7 @@ import {
   EyeOff,
   ExternalLink,
   Play,
+  Sparkles,
 } from "lucide-react";
 
 type BgTheme = "light" | "dark";
@@ -33,7 +34,28 @@ interface PanelState {
   errorMsg?: string;
 }
 
+interface SnowFlake {
+  id: number;
+  leftPct: number;
+  sizePx: number;
+  durationSec: number;
+  delaySec: number;
+  driftPx: number;
+  opacity: number;
+}
+
 const MAX_CONCURRENCY = 2;
+
+const SNOW_FLAKES: SnowFlake[] = [
+  { id: 1, leftPct: 7, sizePx: 13, durationSec: 12, delaySec: 0, driftPx: 18, opacity: 0.45 },
+  { id: 2, leftPct: 18, sizePx: 10, durationSec: 15, delaySec: -4, driftPx: -15, opacity: 0.35 },
+  { id: 3, leftPct: 30, sizePx: 14, durationSec: 13.5, delaySec: -7, driftPx: 20, opacity: 0.42 },
+  { id: 4, leftPct: 44, sizePx: 11, durationSec: 16, delaySec: -2, driftPx: -16, opacity: 0.34 },
+  { id: 5, leftPct: 58, sizePx: 13, durationSec: 14, delaySec: -9, driftPx: 16, opacity: 0.44 },
+  { id: 6, leftPct: 70, sizePx: 10, durationSec: 15.5, delaySec: -5, driftPx: -18, opacity: 0.36 },
+  { id: 7, leftPct: 82, sizePx: 14, durationSec: 12.5, delaySec: -8, driftPx: 18, opacity: 0.42 },
+  { id: 8, leftPct: 92, sizePx: 11, durationSec: 14.5, delaySec: -3, driftPx: -14, opacity: 0.38 },
+];
 
 function guessNextChapterUrl(currentUrl: string): string | null {
   try {
@@ -93,6 +115,10 @@ function cleanArabic(raw: string): string {
     .replace(/\*\*/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function clampPct(val: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, val));
 }
 
 export default function WisalReaderPage() {
@@ -205,21 +231,21 @@ export default function WisalReaderPage() {
           return {
             xPct:
               typeof obj.xPct === "number" && Number.isFinite(obj.xPct)
-                ? obj.xPct
+                ? clampPct(obj.xPct, 5, 95)
                 : 50,
             yPct:
               typeof obj.yPct === "number" && Number.isFinite(obj.yPct)
-                ? obj.yPct
+                ? clampPct(obj.yPct, 5, 95)
                 : 50,
             widthPct:
               typeof obj.widthPct === "number" &&
               Number.isFinite(obj.widthPct)
-                ? obj.widthPct
+                ? clampPct(obj.widthPct, 14, 85)
                 : 36,
             heightPct:
               typeof obj.heightPct === "number" &&
               Number.isFinite(obj.heightPct)
-                ? obj.heightPct
+                ? clampPct(obj.heightPct, 6, 40)
                 : 11,
             bgTheme: obj.bgTheme === "dark" ? "dark" : "light",
             arabic,
@@ -495,9 +521,74 @@ export default function WisalReaderPage() {
   }, [panels]);
 
   return (
-    <main dir="rtl" className="min-h-screen bg-black text-white">
-      <section className="mx-auto max-w-3xl px-4 py-8 md:px-6 md:py-12">
-        <div className="rounded-3xl border border-white/10 bg-black p-5 md:p-6">
+    <main
+      dir="rtl"
+      className="relative min-h-screen overflow-x-hidden bg-black text-white"
+    >
+      <style jsx global>{`
+        @keyframes snowFall {
+          0% {
+            transform: translate3d(0, -10vh, 0) rotate(0deg);
+          }
+          50% {
+            transform: translate3d(var(--drift, 16px), 50vh, 0) rotate(120deg);
+          }
+          100% {
+            transform: translate3d(calc(var(--drift, 16px) * -0.4), 110vh, 0) rotate(240deg);
+          }
+        }
+        .snow-flake {
+          animation-name: snowFall;
+          animation-timing-function: linear;
+          animation-iteration-count: infinite;
+          will-change: transform;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .snow-flake {
+            animation: none;
+            display: none;
+          }
+        }
+      `}</style>
+
+      {/* ثلوج خفيفة متحركة */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+      >
+        {SNOW_FLAKES.map((flake) => (
+          <span
+            key={flake.id}
+            style={
+              {
+                left: `${flake.leftPct}%`,
+                top: "-24px",
+                fontSize: `${flake.sizePx}px`,
+                opacity: flake.opacity,
+                animationDuration: `${flake.durationSec}s`,
+                animationDelay: `${flake.delaySec}s`,
+                "--drift": `${flake.driftPx}px`,
+              } as React.CSSProperties
+            }
+            className="snow-flake absolute select-none leading-none"
+          >
+            ❄️
+          </span>
+        ))}
+      </div>
+
+      <section className="relative z-10 mx-auto max-w-3xl px-4 py-8 md:px-6 md:py-12">
+        {/* أيقونة وعنوان في الوسط */}
+        <header className="mb-6 flex flex-col items-center justify-center text-center">
+          <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-pink-400/30 bg-pink-500/10 text-pink-300 shadow-[0_0_25px_rgba(244,114,182,0.18)]">
+            <Sparkles size={26} />
+          </div>
+          <h1 className="text-xl font-extrabold tracking-tight text-white sm:text-2xl">
+            مانجاتك بلغتك ! 💜
+          </h1>
+        </header>
+
+        <div className="rounded-3xl border border-white/10 bg-black/85 p-5 backdrop-blur-xs md:p-6">
           <label className="mb-3 block text-sm font-semibold text-gray-200">
             رابط الفصل
           </label>
@@ -542,12 +633,12 @@ export default function WisalReaderPage() {
         </div>
 
         {chapterReady && panels.length > 0 && (
-          <section className="mt-6 rounded-3xl border border-white/10 bg-black p-4 md:p-6">
+          <section className="mt-6 rounded-3xl border border-white/10 bg-black/85 p-4 backdrop-blur-xs md:p-6">
             <div className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
               <div>
                 <div className="flex items-center gap-2.5">
                   <BookOpen className="text-purple-400" size={20} />
-                  <h1 className="text-lg font-bold">{chapterTitle}</h1>
+                  <h2 className="text-lg font-bold">{chapterTitle}</h2>
                 </div>
 
                 <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-400">
@@ -688,13 +779,10 @@ export default function WisalReaderPage() {
                           {panel.bubbles.map((bubble, bIdx) => {
                             const dark = isDarkBg(bubble.bgTheme);
                             const boxWidth = Math.min(
-                              84,
-                              Math.max(16, bubble.widthPct * 1.18)
+                              82,
+                              Math.max(16, bubble.widthPct * 1.1)
                             );
-                            const boxHeight = Math.min(
-                              36,
-                              Math.max(7, bubble.heightPct * 1.18)
-                            );
+                            const longText = bubble.arabic.length > 48;
 
                             return (
                               <div
@@ -703,16 +791,24 @@ export default function WisalReaderPage() {
                                   left: `${bubble.xPct}%`,
                                   top: `${bubble.yPct}%`,
                                   width: `${boxWidth}%`,
-                                  minHeight: `${boxHeight}%`,
                                   transform: "translate(-50%, -50%)",
+                                  color: dark ? "#FFFFFF" : "#111111",
+                                  textShadow: dark
+                                    ? "0 0 5px rgba(0,0,0,0.98), 0 1px 3px rgba(0,0,0,0.98), 0 0 10px rgba(0,0,0,0.85)"
+                                    : "0 0 5px rgba(255,255,255,0.98), 0 1px 3px rgba(255,255,255,0.98), 0 0 10px rgba(255,255,255,0.85)",
                                 }}
-                                className={`absolute flex max-w-[88%] items-center justify-center rounded-2xl px-2.5 py-1 text-center text-xs font-extrabold leading-snug sm:text-sm ${
-                                  dark
-                                    ? "bg-[#121018] text-white shadow-[0_2px_10px_rgba(0,0,0,0.65)]"
-                                    : "bg-white text-[#14121c] shadow-[0_2px_10px_rgba(0,0,0,0.28)]"
+                                className={`absolute flex items-center justify-center px-1.5 py-0.5 text-center font-extrabold leading-snug transition-opacity duration-200 ${
+                                  longText
+                                    ? "text-[11px] sm:text-xs"
+                                    : "text-xs sm:text-sm"
                                 }`}
                               >
-                                {bubble.arabic}
+                                <span
+                                  dir="rtl"
+                                  className="break-words"
+                                >
+                                  {bubble.arabic}
+                                </span>
                               </div>
                             );
                           })}
