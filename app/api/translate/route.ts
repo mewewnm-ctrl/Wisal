@@ -1,6 +1,6 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import sharp from "sharp";
+import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
@@ -8,18 +8,25 @@ export const runtime = "nodejs";
 export const maxDuration = 60;
 
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
-const OPENAI_TIMEOUT_MS = 12000;
-const GEMINI_TIMEOUT_MS = 12000;
-const IMAGE_TIMEOUT_MS = 8000;
+const ALLOW_OPENAI_FALLBACK =
+  process.env.ALLOW_OPENAI_FALLBACK === "true";
+
+const OPENAI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS || 15000);
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 22000);
+const IMAGE_TIMEOUT_MS = Number(process.env.IMAGE_TIMEOUT_MS || 10000);
+
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 4;
-const MAX_CONTEXT_LENGTH = 1200;
+const MAX_CONTEXT_LENGTH = 2000;
+const CACHE_TTL_MS = 1000 * 60 * 30; // 30 دقيقة
+const MAX_CACHE_ENTRIES = 200;
 
 const GEMINI_MODELS = [
-  process.env.GEMINI_MODEL || "gemini-2.5-flash",
+  process.env.GEMINI_MODEL,
+  "gemini-3.5-flash-lite",
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
-].filter((v, i, arr) => Boolean(v) && arr.indexOf(v) === i);
+].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
 
 type BgTheme = "light" | "dark";
 
@@ -36,11 +43,59 @@ interface BubbleItem {
   heightPct: number;
   bgTheme: BgTheme;
   arabic: string;
+  sourceText?: string;
+}
+
+interface CacheEntry {
+  expiresAt: number;
+  bubbles: BubbleItem[];
+  captions: string[];
+  provider: string;
 }
 
 const globalForWisal = globalThis as typeof globalThis & {
   __wisalAssistants?: AssistantKey[];
+  __wisalTranslationCache?: Map<string, CacheEntry>;
 };
+
+function getTranslationCache(): Map<string, CacheEntry> {
+  if (!globalForWisal.__wisalTranslationCache) {
+    globalForWisal.__wisalTranslationCache = new Map<string, CacheEntry>();
+  }
+  return globalForWisal.__wisalTranslationCache;
+}
+
+function getCachedTranslation(key: string): CacheEntry | null {
+  const cache = getTranslationCache();
+  const entry = cache.get(key);
+  if (!entry) return null;
+
+  if (Date.now() > entry.expiresAt) {
+    cache.delete(key);
+    return null;
+  }
+
+  // تحديث الترتيب (LRU بسيط)
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry;
+}
+
+function setCachedTranslation(key: string, value: Omit<CacheEntry, "expiresAt">): void {
+  const cache = getTranslationCache();
+
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey) {
+      cache.delete(oldestKey);
+    }
+  }
+
+  cache.set(key, {
+    ...value,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  });
+}
 
 function getOpenAIKeys(): string[] {
   return Object.entries(process.env)
@@ -50,9 +105,7 @@ function getOpenAIKeys(): string[] {
         typeof value === "string" &&
         value.trim().length > 0
     )
-    .sort(([a], [b]) =>
-      a.localeCompare(b, undefined, { numeric: true })
-    )
+    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
     .map(([, value]) => value!.trim());
 }
 
@@ -102,9 +155,7 @@ function clampNum(
   fallback: number
 ): number {
   const n = Number(val);
-
   if (!Number.isFinite(n)) return fallback;
-
   return Math.max(min, Math.min(max, n));
 }
 
@@ -112,22 +163,31 @@ function sanitizeArabic(raw: string): string {
   const cleaned = raw
     .replace(/```json|```/gi, "")
     .replace(/\*\*/g, "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
     .replace(/\s+/g, " ")
     .trim();
 
   if (!cleaned) return "";
 
-  if (/^(لا توجد نصوص|no text|none|null)$/i.test(cleaned)) {
+  if (
+    /^(لا توجد نصوص|لا يوجد نص|no text|none|null|n\/a|empty)$/i.test(
+      cleaned
+    )
+  ) {
     return "";
   }
 
   return cleaned;
 }
 
+function sanitizeSourceText(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\s+/g, " ").trim().slice(0, 400);
+}
+
 function normalizeBgTheme(raw: unknown): BgTheme {
   if (typeof raw === "string") {
     const lower = raw.toLowerCase();
-
     if (
       lower.includes("dark") ||
       lower.includes("black") ||
@@ -138,27 +198,19 @@ function normalizeBgTheme(raw: unknown): BgTheme {
       return "dark";
     }
   }
-
   return "light";
 }
 
 function isPrivateIPv4(ip: string): boolean {
   const parts = ip.split(".").map(Number);
-
   if (
     parts.length !== 4 ||
-    parts.some(
-      (part) =>
-        !Number.isInteger(part) ||
-        part < 0 ||
-        part > 255
-    )
+    parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
   ) {
     return true;
   }
 
   const [a, b] = parts;
-
   return (
     a === 0 ||
     a === 10 ||
@@ -175,14 +227,12 @@ function isPrivateIPv4(ip: string): boolean {
 
 function isPrivateIP(ip: string): boolean {
   const version = isIP(ip);
-
   if (version === 4) {
     return isPrivateIPv4(ip);
   }
 
   if (version === 6) {
     const normalized = ip.toLowerCase();
-
     if (
       normalized === "::" ||
       normalized === "::1" ||
@@ -195,7 +245,6 @@ function isPrivateIP(ip: string): boolean {
 
     if (normalized.startsWith("::ffff:")) {
       const mapped = normalized.slice(7);
-
       if (isIP(mapped) === 4) {
         return isPrivateIPv4(mapped);
       }
@@ -209,7 +258,6 @@ function isPrivateIP(ip: string): boolean {
 
 async function validateImageUrl(value: string): Promise<URL> {
   let url: URL;
-
   try {
     url = new URL(value);
   } catch {
@@ -225,7 +273,6 @@ async function validateImageUrl(value: string): Promise<URL> {
   }
 
   const hostname = url.hostname.toLowerCase();
-
   if (
     hostname === "localhost" ||
     hostname.endsWith(".localhost") ||
@@ -236,14 +283,12 @@ async function validateImageUrl(value: string): Promise<URL> {
   }
 
   const directIP = isIP(hostname);
-
   if (directIP) {
     if (isPrivateIP(hostname)) {
       throw new Error("عنوان الصورة غير مسموح");
     }
   } else {
     let addresses: { address: string; family: number }[];
-
     try {
       addresses = await lookup(hostname, { all: true });
     } catch {
@@ -261,13 +306,8 @@ async function validateImageUrl(value: string): Promise<URL> {
   return url;
 }
 
-async function readImageWithLimit(
-  response: Response
-): Promise<Buffer> {
-  const contentLength = Number(
-    response.headers.get("content-length") || 0
-  );
-
+async function readImageWithLimit(response: Response): Promise<Buffer> {
+  const contentLength = Number(response.headers.get("content-length") || 0);
   if (contentLength > MAX_IMAGE_BYTES) {
     throw new Error("حجم صورة اللوحة كبير جدًا");
   }
@@ -283,12 +323,10 @@ async function readImageWithLimit(
   try {
     while (true) {
       const { done, value } = await reader.read();
-
       if (done) break;
       if (!value) continue;
 
       total += value.byteLength;
-
       if (total > MAX_IMAGE_BYTES) {
         await reader.cancel();
         throw new Error("حجم صورة اللوحة كبير جدًا");
@@ -326,7 +364,6 @@ async function fetchImageSafely(
 
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
-
       await response.body?.cancel();
 
       if (!location || attempt === MAX_REDIRECTS) {
@@ -339,17 +376,12 @@ async function fetchImageSafely(
 
     if (!response.ok) {
       await response.body?.cancel();
-
-      throw new Error(
-        `تعذر تحميل صورة اللوحة (${response.status})`
-      );
+      throw new Error(`تعذر تحميل صورة اللوحة (${response.status})`);
     }
 
     const contentType = response.headers.get("content-type") || "";
-
     if (!contentType.toLowerCase().startsWith("image/")) {
       await response.body?.cancel();
-
       throw new Error("الرابط لا يحتوي على صورة صالحة");
     }
 
@@ -359,11 +391,11 @@ async function fetchImageSafely(
   throw new Error("تعذر تحميل صورة اللوحة");
 }
 
-async function loadPanelImageBase64(
+async function loadOptimizedPanelImage(
   req: NextRequest,
   imageUrl: string,
   sourceUrl?: string
-): Promise<string> {
+): Promise<{ base64: string; imageHash: string }> {
   let resolvedUrl = imageUrl;
   let imageReferer = sourceUrl;
 
@@ -393,258 +425,93 @@ async function loadPanelImageBase64(
     ) {
       throw error;
     }
-
     throw new Error("رابط صورة اللوحة غير صالح");
   }
 
-  const raw = await fetchImageSafely(
-    resolvedUrl,
-    imageReferer
-  );
-
+  const raw = await fetchImageSafely(resolvedUrl, imageReferer);
   if (raw.length < 1000) {
     throw new Error("صورة اللوحة فارغة أو غير صالحة");
   }
 
-  let resized: Buffer;
-
+  let optimized: Buffer;
   try {
-    resized = await sharp(raw, {
-      limitInputPixels: 40000000,
-    })
+    const meta = await sharp(raw, { limitInputPixels: 40000000 })
+      .rotate()
+      .metadata();
+
+    // ضبط أبعاد متوازنة للوحات المانهوا الطويلة دون فقدان وضوح النصوص الصغيرة
+    const targetWidth =
+      meta.width && meta.width > 960 ? 960 : meta.width || 960;
+
+    optimized = await sharp(raw, { limitInputPixels: 40000000 })
       .rotate()
       .resize({
-        width: 720,
+        width: targetWidth,
         withoutEnlargement: true,
+        kernel: sharp.kernel.lanczos3,
       })
-      .jpeg({ quality: 72 })
+      .sharpen({ sigma: 0.6 })
+      .jpeg({ quality: 80, mozjpeg: true })
       .toBuffer();
   } catch {
     throw new Error("تعذر معالجة صورة اللوحة");
   }
 
-  return resized.toString("base64");
+  const imageHash = createHash("sha256").update(optimized).digest("hex");
+  return {
+    base64: optimized.toString("base64"),
+    imageHash,
+  };
 }
 
 // ======================================================
-// WISAL SMART CONTEXTUAL TRANSLATION PROMPT
+// WISAL CONTEXTUAL TRANSLATION PROMPT
 // ======================================================
 
 function createPrompt(context: string): string {
-  const safeContext = context.trim().slice(
-    0,
-    MAX_CONTEXT_LENGTH
-  );
+  const safeContext = context.trim().slice(0, MAX_CONTEXT_LENGTH);
 
   const contextSection = safeContext
-    ? `
-السياق السابق من الفصل:
-"${safeContext}"
+    ? `السياق السابق من الفصل والحوارات:
+"""
+${safeContext}
+"""
+استخدم هذا السياق بدقة لتحديد:
+- المتحدثين المحتملين وجنسهم (مذكر/مؤنث) والضمائر المناسبة.
+- أسماء الشخصيات والأماكن والمصطلحات الثابتة دون تغييرها عشوائياً.
+- تسلسل المشهد والانفعالات (غضب، سخرية، جدية، دهشة، حزن).`
+    : `لا يوجد سياق سابق مرسل.
+اعتمد على اللوحة الحالية فقط دون افتراض أسماء أو علاقات أو أحداث غير ظاهرة.`;
 
-استفد من السياق السابق في:
-- فهم الشخصيات المتحدثة.
-- ربط الحوار الحالي بالحوار السابق.
-- المحافظة على الأسماء والضمائر.
-- فهم العلاقات والانفعالات.
-- تجنب تغيير ترجمة المصطلحات المتكررة دون سبب.
-`
-    : `
-لا يتوفر سياق سابق.
-اعتمد على الصورة الحالية فقط، ولا تخترع أسماء أو علاقات أو أحداثًا.
-`;
+  return `أنت مترجم ومحرر حوارات مانهوا محترف من الإنجليزية إلى العربية.
+مهمتك قراءة اللوحة كاملة واستخراج النصوص المقروءة وترجمتها إلى عربية فصحى حديثة وسلسة وطبيعية كحوار أصلي.
 
-  return `أنت مترجم مانهوا محترف ومحرر حوارات عربي، تعمل على ترجمة المانهوا من الإنجليزية إلى العربية بجودة تحريرية عالية.
+قواعد العمل:
+1. الفهم والسياق:
+   - اقرأ جميع النصوص في اللوحة قبل ترجمتها لفهم سياق الحوار وترابط الجمل.
+   - حافظ على الضمائر وتذكير/تأنيث المخاطب أو المتحدث بحسب السياق واللوحة.
+   - ثبّت أسماء الشخصيات والأماكن والمصطلحات ولا تخترع أي معلومات غير موجودة.
+   - اجعل العبارات موجزة ومناسبة لحجم الفقاعة دون الإخلال بالمعنى أو نبرة الشخصية.
 
-مهمتك:
-قراءة الصورة كاملة، وفهم المشهد والحوار، واستخراج كل النصوص الظاهرة وترجمتها إلى عربية طبيعية.
+2. الاستخراج والمواقع:
+   - استخرج فقاعات الحوار، التفكير الداخلي، صناديق السرد، والعناوين الواضحة بترتيب ظهورها.
+   - لا تدمج فقاعات منفصلة ولا تكرر نفس الفقاعة.
+   - إذا كانت اللوحة خالية من نص واضح، أعد [] فقط.
+   - حدد box_2d بالترتيب [ymin, xmin, ymax, xmax] بقيم من 0 إلى 1000 تلتف حول منطقة النص داخل الفقاعة بدقة دون تجاوزها.
+   - حدد bgTheme كـ "light" للخلفيات الفاتحة أو "dark" للخلفيات الداكنة.
 
-━━━━━━━━━━━━━━━━━━
-1. فهم المشهد والشخصيات
-━━━━━━━━━━━━━━━━━━
-- اقرأ جميع النصوص والفقاعات قبل البدء بالترجمة.
-- افهم تسلسل الحوار وعلاقة الجمل ببعضها.
-- ميّز بين المتحدثين عندما تسمح الصورة والسياقات بذلك.
-- انتبه إلى جنس الشخصية عند استخدام الضمائر.
-- لا تفترض جنس الشخصية أو اسمها دون دليل.
-- حافظ على اتساق الأسماء والمصطلحات داخل السياق المتاح.
-- لا تخلط بين الحوار والتفكير الداخلي والسرد.
-
-━━━━━━━━━━━━━━━━━━
-2. جودة الترجمة العربية
-━━━━━━━━━━━━━━━━━━
-- استخدم عربية فصحى حديثة وسلسة.
-- اجعل الحوار طبيعيًا وكأنه كُتب بالعربية أصلًا.
-- تجنب الترجمة الحرفية وترتيب الجمل الإنجليزي.
-- انقل المعنى المقصود وليس الكلمات منفردة.
-- حافظ على نبرة كل شخصية وطريقة حديثها.
-- انقل الغضب والخوف والحزن والسخرية والارتباك والدهشة بدقة.
-- استخدم ضمائر صحيحة ومتناسقة.
-- لا تضف تفسيرات أو معلومات غير موجودة.
-- لا تحذف أي جزء واضح من الحوار.
-- لا تجعل كل الشخصيات تتحدث بالأسلوب نفسه.
-- اجعل العبارات قصيرة بما يناسب مساحة الفقاعة دون الإخلال بالمعنى.
-
-━━━━━━━━━━━━━━━━━━
-3. استخراج النصوص
-━━━━━━━━━━━━━━━━━━
-استخرج جميع النصوص المقروءة بوضوح، ومنها:
-- فقاعات الحوار.
-- فقاعات التفكير الداخلي.
-- مربعات السرد والتعليق.
-- العناوين والنصوص الجانبية.
-- المؤثرات الصوتية الواضحة.
-
-قواعد الاستخراج:
-- لا تخترع نصًا غير موجود.
-- لا تكرر الفقاعة نفسها.
-- لا تدمج فقاعات مستقلة.
-- لا تتجاهل النصوص الصغيرة إذا كانت مقروءة.
-- حافظ على ترتيب ظهور النصوص في الصورة.
-- إذا لم يوجد نص واضح، أعد مصفوفة فارغة [].
-
-━━━━━━━━━━━━━━━━━━
-4. تحديد مواقع الفقاعات
-━━━━━━━━━━━━━━━━━━
-لكل نص مستخرج:
-- حدد حدود الفقاعة أو مساحة النص الفعلية.
-- استخدم box_2d بالترتيب:
-  [ymin, xmin, ymax, xmax]
-- جميع القيم يجب أن تكون بين 0 و1000.
-- لا تستخدم إحداثيات عشوائية أو متكررة.
-- لا تجعل صندوق النص أكبر بكثير من مساحة الفقاعة.
-- حدد لون الخلفية:
-  "light" للخلفيات الفاتحة.
-  "dark" للخلفيات الداكنة.
-
-━━━━━━━━━━━━━━━━━━
-5. اتساق السياق
-━━━━━━━━━━━━━━━━━━
+3. السياق:
 ${contextSection}
 
-لا تتعامل مع كل فقاعة باعتبارها جملة مستقلة.
-افهم الحوار كاملًا أولًا، ثم ترجم الفقاعات مع مراعاة ارتباطها ببعضها.
-
-━━━━━━━━━━━━━━━━━━
-6. التحقق قبل الإخراج
-━━━━━━━━━━━━━━━━━━
-قبل إخراج النتيجة:
-- تأكد أن كل نص عربي يقابل نصًا موجودًا بالصورة.
-- راجع سلامة اللغة والضمائر.
-- تأكد من عدم تكرار الفقاعات.
-- تأكد من صحة ترتيب الإحداثيات.
-- تأكد من أن الترجمة تنقل المعنى الأصلي.
-- لا تضع أي نص غير واضح أو متخيل.
-
-━━━━━━━━━━━━━━━━━━
-7. صيغة الإخراج الإلزامية
-━━━━━━━━━━━━━━━━━━
-أعد JSON صالحًا فقط، دون Markdown أو شرح أو مقدمة.
-
-استخدم هذا الشكل:
+4. صيغة الإخراج (JSON فقط بدون أي شرح أو Markdown):
 [
   {
-    "box_2d": [100, 100, 300, 400],
+    "source": "النص الإنجليزي كما ظهر في اللوحة",
+    "box_2d": [120, 150, 260, 420],
     "bgTheme": "light",
-    "arabic": "الترجمة العربية الطبيعية"
+    "arabic": "الترجمة العربية السلسة"
   }
-]
-
-إذا لم يوجد نص واضح:
-[]
-
-لا تضف أي مفاتيح أخرى إلى JSON.`;
-}
-
-async function callOpenAI(
-  apiKey: string,
-  base64: string,
-  prompt: string
-): Promise<string> {
-  const response = await fetch(
-    "https://api.openai.com/v1/chat/completions",
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: OPENAI_MODEL,
-        temperature: 0.15,
-        max_tokens: 1400,
-        messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: prompt,
-              },
-              {
-                type: "image_url",
-                image_url: {
-                  url: `data:image/jpeg;base64,${base64}`,
-                  detail: "low",
-                },
-              },
-            ],
-          },
-        ],
-      }),
-      signal: AbortSignal.timeout(OPENAI_TIMEOUT_MS),
-    }
-  );
-
-  const data = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    throw new Error(
-      data?.error?.message || `فشل OpenAI (${response.status})`
-    );
-  }
-
-  const result = data?.choices?.[0]?.message?.content;
-
-  if (typeof result !== "string" || !result.trim()) {
-    throw new Error("لم يرجع OpenAI نتيجة ترجمة صالحة");
-  }
-
-  return result;
-}
-
-async function callOpenAIPool(
-  keys: string[],
-  base64: string,
-  prompt: string
-): Promise<string> {
-  let lastError = "فشلت ترجمة OpenAI";
-
-  for (const key of keys) {
-    try {
-      return await callOpenAI(key, base64, prompt);
-    } catch (error) {
-      lastError =
-        error instanceof Error
-          ? error.message
-          : "فشل اتصال OpenAI";
-
-      console.error("[Wisal OpenAI]", lastError);
-
-      if (
-        lastError.toLowerCase().includes("invalid api key") ||
-        lastError.includes("Incorrect API key") ||
-        lastError.includes("401") ||
-        lastError.includes("429") ||
-        lastError.toLowerCase().includes("quota") ||
-        lastError.toLowerCase().includes("billing") ||
-        lastError.toLowerCase().includes("no credits remaining")
-      ) {
-        continue;
-      }
-    }
-  }
-
-  throw new Error(lastError);
+]`;
 }
 
 async function callGemini(
@@ -653,23 +520,15 @@ async function callGemini(
   prompt: string
 ): Promise<string> {
   if (pool.length === 0) {
-    throw new Error("لم يتم إعداد أي مفتاح ترجمة صالح");
+    throw new Error("لم يتم إعداد أي مفتاح GEMINI_API_KEY في Railway");
   }
 
+  const now = Date.now();
   const sorted = [...pool].sort((a, b) => {
-    const now = Date.now();
-
-    const aAvailable = a.cooldownUntil <= now;
-    const bAvailable = b.cooldownUntil <= now;
-
-    if (aAvailable !== bAvailable) {
-      return aAvailable ? -1 : 1;
-    }
-
-    if (a.inFlight !== b.inFlight) {
-      return a.inFlight - b.inFlight;
-    }
-
+    const aAvail = a.cooldownUntil <= now;
+    const bAvail = b.cooldownUntil <= now;
+    if (aAvail !== bAvail) return aAvail ? -1 : 1;
+    if (a.inFlight !== b.inFlight) return a.inFlight - b.inFlight;
     return a.cooldownUntil - b.cooldownUntil;
   });
 
@@ -711,7 +570,8 @@ async function callGemini(
                 ],
                 generationConfig: {
                   temperature: 0.15,
-                  maxOutputTokens: 1400,
+                  maxOutputTokens: 2048,
+                  responseMimeType: "application/json",
                 },
               }),
               signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
@@ -734,16 +594,14 @@ async function callGemini(
             continue;
           }
 
-          lastError =
-            data?.error?.message || `Gemini ${response.status}`;
+          lastError = data?.error?.message || `Gemini ${response.status}`;
 
           if (response.status === 429) {
-            assistant.cooldownUntil = Date.now() + 30000;
+            assistant.cooldownUntil = Date.now() + 20000;
             break;
           }
 
           const lowerErr = lastError.toLowerCase();
-
           if (
             response.status === 404 ||
             response.status === 400 ||
@@ -764,18 +622,80 @@ async function callGemini(
           throw new Error(lastError);
         } catch (error) {
           lastError =
-            error instanceof Error
-              ? error.message
-              : "فشل اتصال Gemini";
-
+            error instanceof Error ? error.message : "فشل اتصال Gemini";
           continue;
         }
       }
     } finally {
-      assistant.inFlight = Math.max(
-        0,
-        assistant.inFlight - 1
-      );
+      assistant.inFlight = Math.max(0, assistant.inFlight - 1);
+    }
+  }
+
+  throw new Error(lastError);
+}
+
+async function callOpenAI(
+  apiKey: string,
+  base64: string,
+  prompt: string
+): Promise<string> {
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: OPENAI_MODEL,
+      temperature: 0.15,
+      max_tokens: 1800,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: prompt },
+            {
+              type: "image_url",
+              image_url: {
+                url: `data:image/jpeg;base64,${base64}`,
+                detail: "auto",
+              },
+            },
+          ],
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(OPENAI_TIMEOUT_MS),
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `فشل OpenAI (${response.status})`);
+  }
+
+  const result = data?.choices?.[0]?.message?.content;
+  if (typeof result !== "string" || !result.trim()) {
+    throw new Error("لم يرجع OpenAI نتيجة ترجمة صالحة");
+  }
+
+  return result;
+}
+
+async function callOpenAIPool(
+  keys: string[],
+  base64: string,
+  prompt: string
+): Promise<string> {
+  let lastError = "فشلت ترجمة OpenAI";
+
+  for (const key of keys) {
+    try {
+      return await callOpenAI(key, base64, prompt);
+    } catch (error) {
+      lastError =
+        error instanceof Error ? error.message : "فشل اتصال OpenAI";
+      console.error("[Wisal OpenAI]", lastError);
     }
   }
 
@@ -783,9 +703,7 @@ async function callGemini(
 }
 
 function parseBubblesFromResponse(raw: string): BubbleItem[] {
-  const cleaned = raw
-    .replace(/```json|```/gi, "")
-    .trim();
+  const cleaned = raw.replace(/```json|```/gi, "").trim();
 
   if (!cleaned || cleaned === "[]") {
     return [];
@@ -793,13 +711,11 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
 
   try {
     const match = cleaned.match(/\[[\s\S]*\]/);
-
     if (!match) {
       return [];
     }
 
     const parsed: unknown = JSON.parse(match[0]);
-
     if (!Array.isArray(parsed)) {
       return [];
     }
@@ -812,7 +728,6 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
       }
 
       const obj = entry as Record<string, unknown>;
-
       const rawText =
         typeof obj.arabic === "string"
           ? obj.arabic
@@ -823,7 +738,6 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
               : "";
 
       const arabic = sanitizeArabic(rawText);
-
       if (!arabic) {
         return;
       }
@@ -848,63 +762,30 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
           ymax > ymin &&
           xmax > xmin
         ) {
-          xPct = clampNum(
-            (xmin + xmax) / 20,
-            5,
-            95,
-            50
-          );
+          const rawWidth = (xmax - xmin) / 10;
+          const rawHeight = (ymax - ymin) / 10;
+          const rawCenterX = (xmin + xmax) / 20;
+          const rawCenterY = (ymin + ymax) / 20;
 
-          yPct = clampNum(
-            (ymin + ymax) / 20,
-            5,
-            95,
-            yPct
-          );
+          widthPct = clampNum(rawWidth, 8, 92, 36);
+          heightPct = clampNum(rawHeight, 4, 40, 11);
 
-          widthPct = clampNum(
-            (xmax - xmin) / 10,
-            12,
-            90,
-            36
-          );
-
-          heightPct = clampNum(
-            (ymax - ymin) / 10,
-            5,
-            35,
-            11
-          );
+          // منع خروج الصندوق عن حدود الصورة
+          const halfW = widthPct / 2;
+          const halfH = heightPct / 2;
+          xPct = clampNum(rawCenterX, halfW, 100 - halfW, 50);
+          yPct = clampNum(rawCenterY, halfH, 100 - halfH, yPct);
         }
       } else {
-        xPct = clampNum(
-          obj.xPct ?? obj.x,
-          5,
-          95,
-          50
-        );
-
-        yPct = clampNum(
-          obj.yPct ?? obj.y,
-          5,
-          95,
-          yPct
-        );
-
-        widthPct = clampNum(
-          obj.widthPct ?? obj.w,
-          12,
-          90,
-          36
-        );
-
-        heightPct = clampNum(
-          obj.heightPct ?? obj.h,
-          5,
-          35,
-          11
-        );
+        widthPct = clampNum(obj.widthPct ?? obj.w, 8, 92, 36);
+        heightPct = clampNum(obj.heightPct ?? obj.h, 4, 40, 11);
+        const halfW = widthPct / 2;
+        const halfH = heightPct / 2;
+        xPct = clampNum(obj.xPct ?? obj.x, halfW, 100 - halfW, 50);
+        yPct = clampNum(obj.yPct ?? obj.y, halfH, 100 - halfH, yPct);
       }
+
+      const sourceText = sanitizeSourceText(obj.source ?? obj.english);
 
       items.push({
         xPct: Number(xPct.toFixed(1)),
@@ -912,12 +793,10 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
         widthPct: Number(widthPct.toFixed(1)),
         heightPct: Number(heightPct.toFixed(1)),
         bgTheme: normalizeBgTheme(
-          obj.bgTheme ??
-          obj.theme ??
-          obj.background ??
-          obj.bg
+          obj.bgTheme ?? obj.theme ?? obj.background ?? obj.bg
         ),
         arabic,
+        ...(sourceText ? { sourceText } : {}),
       });
     });
 
@@ -933,14 +812,10 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
 
     const imageUrl =
-      typeof body?.imageUrl === "string"
-        ? body.imageUrl.trim()
-        : "";
+      typeof body?.imageUrl === "string" ? body.imageUrl.trim() : "";
 
     const sourceUrl =
-      typeof body?.sourceUrl === "string"
-        ? body.sourceUrl.trim()
-        : "";
+      typeof body?.sourceUrl === "string" ? body.sourceUrl.trim() : "";
 
     const context =
       typeof body?.context === "string"
@@ -954,77 +829,84 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const openAIKeys = getOpenAIKeys();
     const geminiPool = getGeminiPool();
+    const openAIKeys = ALLOW_OPENAI_FALLBACK ? getOpenAIKeys() : [];
 
-    if (openAIKeys.length === 0 && geminiPool.length === 0) {
+    if (geminiPool.length === 0 && openAIKeys.length === 0) {
       return NextResponse.json(
         {
           error:
-            "لم يتم إعداد مفاتيح الترجمة. أضيفي OPENAI_API_KEY أو OPENAI_API_KEY_1 أو GEMINI_API_KEY في إعدادات Railway.",
+            "لم يتم إعداد GEMINI_API_KEY في إعدادات Railway.",
         },
         { status: 500 }
       );
     }
 
-    const base64 = await loadPanelImageBase64(
+    const { base64, imageHash } = await loadOptimizedPanelImage(
       req,
       imageUrl,
       sourceUrl || undefined
     );
 
+    const cacheKey = createHash("sha256")
+      .update(`${imageHash}:${context}`)
+      .digest("hex");
+
+    const cached = getCachedTranslation(cacheKey);
+    if (cached) {
+      return NextResponse.json(
+        {
+          bubbles: cached.bubbles,
+          captions: cached.captions,
+          provider: cached.provider,
+          cached: true,
+        },
+        { status: 200 }
+      );
+    }
+
     const prompt = createPrompt(context);
 
     let rawResult = "";
-    let provider = "";
+    let provider = "gemini";
 
-    // Gemini أولاً، ثم OpenAI عند فشل Gemini
     if (geminiPool.length > 0) {
       try {
-        rawResult = await callGemini(
-          geminiPool,
-          base64,
-          prompt
-        );
-
+        rawResult = await callGemini(geminiPool, base64, prompt);
         provider = "gemini";
       } catch (geminiError) {
         console.error(
-          "[Wisal Gemini Fallback]",
-          geminiError instanceof Error
-            ? geminiError.message
-            : geminiError
+          "[Wisal Gemini Error]",
+          geminiError instanceof Error ? geminiError.message : geminiError
         );
 
-        if (openAIKeys.length === 0) {
+        if (!ALLOW_OPENAI_FALLBACK || openAIKeys.length === 0) {
           throw geminiError;
         }
 
-        rawResult = await callOpenAIPool(
-          openAIKeys,
-          base64,
-          prompt
-        );
-
+        rawResult = await callOpenAIPool(openAIKeys, base64, prompt);
         provider = "openai";
       }
     } else {
-      rawResult = await callOpenAIPool(
-        openAIKeys,
-        base64,
-        prompt
-      );
-
+      rawResult = await callOpenAIPool(openAIKeys, base64, prompt);
       provider = "openai";
     }
 
     const bubbles = parseBubblesFromResponse(rawResult);
+    const captions = bubbles.map((bubble) => bubble.arabic);
+
+    setCachedTranslation(cacheKey, {
+      bubbles,
+      captions,
+      provider,
+    });
 
     return NextResponse.json(
       {
         bubbles,
-        captions: bubbles.map((bubble) => bubble.arabic),
+        captions,
         provider,
+        cached: false,
       },
       { status: 200 }
     );
@@ -1037,9 +919,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         error:
-          error instanceof Error
-            ? error.message
-            : "حدث خطأ أثناء ترجمة اللوحة",
+          error instanceof Error ? error.message : "حدث خطأ أثناء ترجمة اللوحة",
       },
       { status: 500 }
     );
