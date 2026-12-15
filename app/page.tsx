@@ -34,27 +34,29 @@ interface PanelState {
   errorMsg?: string;
 }
 
-interface SnowFlake {
+interface SnowPetal {
   id: number;
   leftPct: number;
-  sizePx: number;
+  widthPx: number;
+  heightPx: number;
   durationSec: number;
   delaySec: number;
   driftPx: number;
   opacity: number;
+  rotateDeg: number;
 }
 
 const MAX_CONCURRENCY = 2;
 
-const SNOW_FLAKES: SnowFlake[] = [
-  { id: 1, leftPct: 7, sizePx: 13, durationSec: 12, delaySec: 0, driftPx: 18, opacity: 0.45 },
-  { id: 2, leftPct: 18, sizePx: 10, durationSec: 15, delaySec: -4, driftPx: -15, opacity: 0.35 },
-  { id: 3, leftPct: 30, sizePx: 14, durationSec: 13.5, delaySec: -7, driftPx: 20, opacity: 0.42 },
-  { id: 4, leftPct: 44, sizePx: 11, durationSec: 16, delaySec: -2, driftPx: -16, opacity: 0.34 },
-  { id: 5, leftPct: 58, sizePx: 13, durationSec: 14, delaySec: -9, driftPx: 16, opacity: 0.44 },
-  { id: 6, leftPct: 70, sizePx: 10, durationSec: 15.5, delaySec: -5, driftPx: -18, opacity: 0.36 },
-  { id: 7, leftPct: 82, sizePx: 14, durationSec: 12.5, delaySec: -8, driftPx: 18, opacity: 0.42 },
-  { id: 8, leftPct: 92, sizePx: 11, durationSec: 14.5, delaySec: -3, driftPx: -14, opacity: 0.38 },
+const SNOW_PETALS: SnowPetal[] = [
+  { id: 1, leftPct: 7, widthPx: 10, heightPx: 15, durationSec: 12.5, delaySec: 0, driftPx: 18, opacity: 0.42, rotateDeg: 18 },
+  { id: 2, leftPct: 18, widthPx: 8, heightPx: 12, durationSec: 15.5, delaySec: -4, driftPx: -15, opacity: 0.32, rotateDeg: -22 },
+  { id: 3, leftPct: 30, widthPx: 11, heightPx: 16, durationSec: 13.5, delaySec: -7, driftPx: 20, opacity: 0.4, rotateDeg: 28 },
+  { id: 4, leftPct: 44, widthPx: 8, heightPx: 13, durationSec: 16.5, delaySec: -2, driftPx: -16, opacity: 0.3, rotateDeg: -15 },
+  { id: 5, leftPct: 58, widthPx: 10, heightPx: 15, durationSec: 14, delaySec: -9, driftPx: 16, opacity: 0.42, rotateDeg: 24 },
+  { id: 6, leftPct: 70, widthPx: 8, heightPx: 12, durationSec: 15.8, delaySec: -5, driftPx: -18, opacity: 0.34, rotateDeg: -20 },
+  { id: 7, leftPct: 82, widthPx: 11, heightPx: 16, durationSec: 13, delaySec: -8, driftPx: 18, opacity: 0.38, rotateDeg: 14 },
+  { id: 8, leftPct: 92, widthPx: 9, heightPx: 14, durationSec: 14.8, delaySec: -3, driftPx: -14, opacity: 0.35, rotateDeg: -18 },
 ];
 
 function guessNextChapterUrl(currentUrl: string): string | null {
@@ -526,53 +528,75 @@ export default function WisalReaderPage() {
       className="relative min-h-screen overflow-x-hidden bg-black text-white"
     >
       <style jsx global>{`
-        @keyframes snowFall {
+        @keyframes snowPetalFall {
           0% {
-            transform: translate3d(0, -10vh, 0) rotate(0deg);
+            transform: translate3d(0, -10vh, 0) rotate(var(--rot, 0deg));
           }
           50% {
-            transform: translate3d(var(--drift, 16px), 50vh, 0) rotate(120deg);
+            transform: translate3d(var(--drift, 16px), 50vh, 0)
+              rotate(calc(var(--rot, 0deg) + 110deg));
           }
           100% {
-            transform: translate3d(calc(var(--drift, 16px) * -0.4), 110vh, 0) rotate(240deg);
+            transform: translate3d(calc(var(--drift, 16px) * -0.4), 110vh, 0)
+              rotate(calc(var(--rot, 0deg) + 220deg));
           }
         }
-        .snow-flake {
-          animation-name: snowFall;
+        .snow-petal {
+          animation-name: snowPetalFall;
           animation-timing-function: linear;
           animation-iteration-count: infinite;
           will-change: transform;
         }
         @media (prefers-reduced-motion: reduce) {
-          .snow-flake {
+          .snow-petal {
             animation: none;
             display: none;
           }
         }
       `}</style>
 
-      {/* ثلوج خفيفة متحركة */}
+      {/* بتلات ثلج خفيفة متحركة */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
       >
-        {SNOW_FLAKES.map((flake) => (
+        {SNOW_PETALS.map((petal) => (
           <span
-            key={flake.id}
+            key={petal.id}
             style={
               {
-                left: `${flake.leftPct}%`,
+                left: `${petal.leftPct}%`,
                 top: "-24px",
-                fontSize: `${flake.sizePx}px`,
-                opacity: flake.opacity,
-                animationDuration: `${flake.durationSec}s`,
-                animationDelay: `${flake.delaySec}s`,
-                "--drift": `${flake.driftPx}px`,
+                width: `${petal.widthPx}px`,
+                height: `${petal.heightPx}px`,
+                opacity: petal.opacity,
+                animationDuration: `${petal.durationSec}s`,
+                animationDelay: `${petal.delaySec}s`,
+                "--drift": `${petal.driftPx}px`,
+                "--rot": `${petal.rotateDeg}deg`,
               } as React.CSSProperties
             }
-            className="snow-flake absolute select-none leading-none"
+            className="snow-petal absolute block select-none"
           >
-            ❄️
+            <svg
+              viewBox="0 0 24 34"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+              className="h-full w-full"
+            >
+              <path
+                d="M12 1.5C12 1.5 22 12.8 22 21.5C22 27.575 17.523 32.5 12 32.5C6.477 32.5 2 27.575 2 21.5C2 12.8 12 1.5 12 1.5Z"
+                fill="rgba(255, 255, 255, 0.72)"
+                stroke="rgba(224, 242, 254, 0.85)"
+                strokeWidth="1.2"
+              />
+              <path
+                d="M12 7C12 7 16.5 14.5 16.5 20.5C16.5 23.6 14.5 26 12 26"
+                stroke="rgba(255, 255, 255, 0.45)"
+                strokeWidth="1"
+                strokeLinecap="round"
+              />
+            </svg>
           </span>
         ))}
       </div>
