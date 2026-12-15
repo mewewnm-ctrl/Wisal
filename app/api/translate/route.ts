@@ -12,20 +12,18 @@ const ALLOW_OPENAI_FALLBACK =
   process.env.ALLOW_OPENAI_FALLBACK === "true";
 
 const OPENAI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS || 15000);
-const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 22000);
+const GEMINI_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 28000);
 const IMAGE_TIMEOUT_MS = Number(process.env.IMAGE_TIMEOUT_MS || 10000);
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 4;
-const MAX_CONTEXT_LENGTH = 2000;
-const CACHE_TTL_MS = 1000 * 60 * 30; // 30 دقيقة
+const MAX_CONTEXT_LENGTH = 1800;
+const CACHE_TTL_MS = 1000 * 60 * 30;
 const MAX_CACHE_ENTRIES = 200;
 
 const GEMINI_MODELS = [
-  process.env.GEMINI_MODEL,
-  "gemini-3.5-flash-lite",
+  process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
   "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
 ].filter((v, i, arr): v is string => Boolean(v) && arr.indexOf(v) === i);
 
 type BgTheme = "light" | "dark";
@@ -75,13 +73,15 @@ function getCachedTranslation(key: string): CacheEntry | null {
     return null;
   }
 
-  // تحديث الترتيب (LRU بسيط)
   cache.delete(key);
   cache.set(key, entry);
   return entry;
 }
 
-function setCachedTranslation(key: string, value: Omit<CacheEntry, "expiresAt">): void {
+function setCachedTranslation(
+  key: string,
+  value: Omit<CacheEntry, "expiresAt">
+): void {
   const cache = getTranslationCache();
 
   if (cache.size >= MAX_CACHE_ENTRIES) {
@@ -439,9 +439,8 @@ async function loadOptimizedPanelImage(
       .rotate()
       .metadata();
 
-    // ضبط أبعاد متوازنة للوحات المانهوا الطويلة دون فقدان وضوح النصوص الصغيرة
     const targetWidth =
-      meta.width && meta.width > 960 ? 960 : meta.width || 960;
+      meta.width && meta.width > 820 ? 820 : meta.width || 820;
 
     optimized = await sharp(raw, { limitInputPixels: 40000000 })
       .rotate()
@@ -450,8 +449,7 @@ async function loadOptimizedPanelImage(
         withoutEnlargement: true,
         kernel: sharp.kernel.lanczos3,
       })
-      .sharpen({ sigma: 0.6 })
-      .jpeg({ quality: 80, mozjpeg: true })
+      .jpeg({ quality: 76, mozjpeg: true })
       .toBuffer();
   } catch {
     throw new Error("تعذر معالجة صورة اللوحة");
@@ -464,10 +462,6 @@ async function loadOptimizedPanelImage(
   };
 }
 
-// ======================================================
-// WISAL CONTEXTUAL TRANSLATION PROMPT
-// ======================================================
-
 function createPrompt(context: string): string {
   const safeContext = context.trim().slice(0, MAX_CONTEXT_LENGTH);
 
@@ -476,37 +470,26 @@ function createPrompt(context: string): string {
 """
 ${safeContext}
 """
-استخدم هذا السياق بدقة لتحديد:
-- المتحدثين المحتملين وجنسهم (مذكر/مؤنث) والضمائر المناسبة.
-- أسماء الشخصيات والأماكن والمصطلحات الثابتة دون تغييرها عشوائياً.
-- تسلسل المشهد والانفعالات (غضب، سخرية، جدية، دهشة، حزن).`
-    : `لا يوجد سياق سابق مرسل.
-اعتمد على اللوحة الحالية فقط دون افتراض أسماء أو علاقات أو أحداث غير ظاهرة.`;
+استفد من هذا السياق لفهم جنس المتحدث والضمائر والأسماء والمصطلحات وتسلسل الحوار.`
+    : `لا يوجد سياق سابق. اعتمد على اللوحة الحالية فقط دون اختراع معلومات.`;
 
   return `أنت مترجم ومحرر حوارات مانهوا محترف من الإنجليزية إلى العربية.
-مهمتك قراءة اللوحة كاملة واستخراج النصوص المقروءة وترجمتها إلى عربية فصحى حديثة وسلسة وطبيعية كحوار أصلي.
+استخرج جميع النصوص المقروءة بوضوح في اللوحة وترجمها إلى عربية فصحى حديثة وسلسة وطبيعية كحوار أصلي.
 
-قواعد العمل:
-1. الفهم والسياق:
-   - اقرأ جميع النصوص في اللوحة قبل ترجمتها لفهم سياق الحوار وترابط الجمل.
-   - حافظ على الضمائر وتذكير/تأنيث المخاطب أو المتحدث بحسب السياق واللوحة.
-   - ثبّت أسماء الشخصيات والأماكن والمصطلحات ولا تخترع أي معلومات غير موجودة.
-   - اجعل العبارات موجزة ومناسبة لحجم الفقاعة دون الإخلال بالمعنى أو نبرة الشخصية.
+قواعد مهمة:
+- حافظ على الضمائر وتذكير/تأنيث المخاطب أو المتحدث بحسب السياق واللوحة.
+- ثبّت أسماء الشخصيات والأماكن والمصطلحات، ولا تخترع معلومات غير موجودة.
+- اجعل العبارات قصيرة ومناسبة للفقاعة دون الإخلال بالمعنى أو الانفعال.
+- إذا لم يوجد نص واضح في اللوحة، أعد [] فقط.
+- حدد box_2d بالترتيب [ymin, xmin, ymax, xmax] بقيم من 0 إلى 1000 حول منطقة النص داخل الفقاعة.
+- حدد bgTheme كـ "light" للخلفيات الفاتحة أو "dark" للخلفيات الداكنة.
 
-2. الاستخراج والمواقع:
-   - استخرج فقاعات الحوار، التفكير الداخلي، صناديق السرد، والعناوين الواضحة بترتيب ظهورها.
-   - لا تدمج فقاعات منفصلة ولا تكرر نفس الفقاعة.
-   - إذا كانت اللوحة خالية من نص واضح، أعد [] فقط.
-   - حدد box_2d بالترتيب [ymin, xmin, ymax, xmax] بقيم من 0 إلى 1000 تلتف حول منطقة النص داخل الفقاعة بدقة دون تجاوزها.
-   - حدد bgTheme كـ "light" للخلفيات الفاتحة أو "dark" للخلفيات الداكنة.
-
-3. السياق:
 ${contextSection}
 
-4. صيغة الإخراج (JSON فقط بدون أي شرح أو Markdown):
+أعد JSON فقط بدون شرح أو Markdown:
 [
   {
-    "source": "النص الإنجليزي كما ظهر في اللوحة",
+    "source": "النص الأصلي",
     "box_2d": [120, 150, 260, 420],
     "bgTheme": "light",
     "arabic": "الترجمة العربية السلسة"
@@ -570,8 +553,7 @@ async function callGemini(
                 ],
                 generationConfig: {
                   temperature: 0.15,
-                  maxOutputTokens: 2048,
-                  responseMimeType: "application/json",
+                  maxOutputTokens: 1600,
                 },
               }),
               signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
@@ -597,7 +579,7 @@ async function callGemini(
           lastError = data?.error?.message || `Gemini ${response.status}`;
 
           if (response.status === 429) {
-            assistant.cooldownUntil = Date.now() + 20000;
+            assistant.cooldownUntil = Date.now() + 15000;
             break;
           }
 
@@ -648,7 +630,7 @@ async function callOpenAI(
     body: JSON.stringify({
       model: OPENAI_MODEL,
       temperature: 0.15,
-      max_tokens: 1800,
+      max_tokens: 1600,
       messages: [
         {
           role: "user",
@@ -767,18 +749,17 @@ function parseBubblesFromResponse(raw: string): BubbleItem[] {
           const rawCenterX = (xmin + xmax) / 20;
           const rawCenterY = (ymin + ymax) / 20;
 
-          widthPct = clampNum(rawWidth, 8, 92, 36);
-          heightPct = clampNum(rawHeight, 4, 40, 11);
+          widthPct = clampNum(rawWidth, 10, 86, 36);
+          heightPct = clampNum(rawHeight, 5, 36, 11);
 
-          // منع خروج الصندوق عن حدود الصورة
           const halfW = widthPct / 2;
           const halfH = heightPct / 2;
           xPct = clampNum(rawCenterX, halfW, 100 - halfW, 50);
           yPct = clampNum(rawCenterY, halfH, 100 - halfH, yPct);
         }
       } else {
-        widthPct = clampNum(obj.widthPct ?? obj.w, 8, 92, 36);
-        heightPct = clampNum(obj.heightPct ?? obj.h, 4, 40, 11);
+        widthPct = clampNum(obj.widthPct ?? obj.w, 10, 86, 36);
+        heightPct = clampNum(obj.heightPct ?? obj.h, 5, 36, 11);
         const halfW = widthPct / 2;
         const halfH = heightPct / 2;
         xPct = clampNum(obj.xPct ?? obj.x, halfW, 100 - halfW, 50);
@@ -835,8 +816,7 @@ export async function POST(req: NextRequest) {
     if (geminiPool.length === 0 && openAIKeys.length === 0) {
       return NextResponse.json(
         {
-          error:
-            "لم يتم إعداد GEMINI_API_KEY في إعدادات Railway.",
+          error: "لم يتم إعداد GEMINI_API_KEY في إعدادات Railway.",
         },
         { status: 500 }
       );
