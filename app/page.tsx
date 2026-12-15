@@ -1,32 +1,18 @@
-
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Languages,
   Link as LinkIcon,
   ArrowLeft,
   ArrowRight,
   BookOpen,
-  Sparkles,
   Loader2,
   RotateCcw,
   Eye,
   EyeOff,
   ExternalLink,
-  ScanText,
   Play,
 } from "lucide-react";
-
-interface Petal {
-  id: number;
-  left: number;
-  size: number;
-  duration: number;
-  delay: number;
-  drift: number;
-  opacity: number;
-}
 
 type BgTheme = "light" | "dark";
 
@@ -47,61 +33,7 @@ interface PanelState {
   errorMsg?: string;
 }
 
-function SakuraPetals() {
-  const [petals, setPetals] = useState<Petal[]>([]);
-
-  useEffect(() => {
-    const generated: Petal[] = Array.from({ length: 18 }, (_, i) => ({
-      id: i,
-      left: (i * 19 + 5) % 100,
-      size: 10 + (i % 4) * 3,
-      duration: 10 + (i % 5) * 2,
-      delay: -(i % 7) * 1.4,
-      drift: i % 2 === 0 ? 24 : -24,
-      opacity: 0.22 + (i % 3) * 0.08,
-    }));
-    setPetals(generated);
-  }, []);
-
-  return (
-    <div
-      aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
-    >
-      <style>{`
-        @keyframes sakuraFall {
-          0% {
-            transform: translate3d(0px, -10%, 0px) rotate(0deg);
-          }
-          50% {
-            transform: translate3d(var(--drift), 50vh, 0px) rotate(180deg);
-          }
-          100% {
-            transform: translate3d(calc(var(--drift) * -0.5), 110vh, 0px) rotate(360deg);
-          }
-        }
-      `}</style>
-
-      {petals.map((petal) => (
-        <span
-          key={petal.id}
-          style={
-            {
-              left: `${petal.left}%`,
-              top: "-24px",
-              width: `${petal.size}px`,
-              height: `${Math.round(petal.size * 0.72)}px`,
-              opacity: petal.opacity,
-              animation: `sakuraFall ${petal.duration}s linear ${petal.delay}s infinite`,
-              ["--drift" as string]: `${petal.drift}px`,
-            } as React.CSSProperties
-          }
-          className="absolute block rounded-tl-full rounded-br-full rounded-tr-sm rounded-bl-sm bg-gradient-to-br from-pink-200 via-pink-300 to-rose-300 shadow-[0_0_8px_rgba(244,114,182,0.22)]"
-        />
-      ))}
-    </div>
-  );
-}
+const MAX_CONCURRENCY = 2;
 
 function guessNextChapterUrl(currentUrl: string): string | null {
   try {
@@ -182,17 +114,17 @@ export default function WisalReaderPage() {
   const panelElementsRef = useRef(new Map<number, HTMLDivElement>());
   const queuedSetRef = useRef(new Set<number>());
   const queueRef = useRef<number[]>([]);
-  const isProcessingQueueRef = useRef(false);
+  const activeWorkersRef = useRef(0);
   const sessionTokenRef = useRef(0);
-  const activeAbortRef = useRef<AbortController | null>(null);
+  const abortControllersRef = useRef(new Set<AbortController>());
 
   const resetSessionState = useCallback(() => {
     sessionTokenRef.current += 1;
-    activeAbortRef.current?.abort();
-    activeAbortRef.current = null;
+    abortControllersRef.current.forEach((ctrl) => ctrl.abort());
+    abortControllersRef.current.clear();
     queuedSetRef.current.clear();
     queueRef.current = [];
-    isProcessingQueueRef.current = false;
+    activeWorkersRef.current = 0;
   }, []);
 
   useEffect(() => {
@@ -201,153 +133,159 @@ export default function WisalReaderPage() {
     };
   }, [resetSessionState]);
 
-  const processQueue = useCallback(async (token: number) => {
-    if (isProcessingQueueRef.current) return;
-    isProcessingQueueRef.current = true;
+  const runNextInQueue = useCallback(async (token: number) => {
+    if (sessionTokenRef.current !== token) return;
+    if (activeWorkersRef.current >= MAX_CONCURRENCY) return;
+
+    const panelNumber = queueRef.current.shift();
+    if (panelNumber === undefined) return;
+
+    const currentPanel = panelsRef.current.find(
+      (p) => p.panelNumber === panelNumber
+    );
+    if (!currentPanel || currentPanel.status === "done") {
+      queuedSetRef.current.delete(panelNumber);
+      if (queueRef.current.length > 0) {
+        void runNextInQueue(token);
+      }
+      return;
+    }
+
+    activeWorkersRef.current += 1;
+
+    setPanels((prev) =>
+      prev.map((p) =>
+        p.panelNumber === panelNumber
+          ? { ...p, status: "translating", errorMsg: undefined }
+          : p
+      )
+    );
+
+    const prevPanel = panelsRef.current.find(
+      (p) => p.panelNumber === panelNumber - 1
+    );
+    const contextText = prevPanel?.bubbles
+      .map((b) => b.arabic)
+      .join(" / ")
+      .slice(0, 180);
+
+    const controller = new AbortController();
+    abortControllersRef.current.add(controller);
 
     try {
-      while (queueRef.current.length > 0) {
-        if (sessionTokenRef.current !== token) break;
+      const res = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          imageUrl: currentPanel.image,
+          sourceUrl: activeUrl || url,
+          context: contextText || "",
+        }),
+      });
 
-        const panelNumber = queueRef.current.shift();
-        if (panelNumber === undefined) continue;
+      const data = await res.json().catch(() => ({}));
+      if (sessionTokenRef.current !== token) return;
 
-        const currentPanel = panelsRef.current.find(
-          (p) => p.panelNumber === panelNumber
+      if (!res.ok) {
+        throw new Error(data.error || "تعذر ترجمة اللوحة");
+      }
+
+      const rawBubbles: unknown[] = Array.isArray(data.bubbles)
+        ? data.bubbles
+        : [];
+
+      const parsedBubbles: BubbleItem[] = rawBubbles
+        .map((b): BubbleItem | null => {
+          if (!b || typeof b !== "object") return null;
+          const obj = b as Record<string, unknown>;
+          const arabic =
+            typeof obj.arabic === "string" ? cleanArabic(obj.arabic) : "";
+          if (!arabic) return null;
+          return {
+            xPct:
+              typeof obj.xPct === "number" && Number.isFinite(obj.xPct)
+                ? obj.xPct
+                : 50,
+            yPct:
+              typeof obj.yPct === "number" && Number.isFinite(obj.yPct)
+                ? obj.yPct
+                : 50,
+            widthPct:
+              typeof obj.widthPct === "number" &&
+              Number.isFinite(obj.widthPct)
+                ? obj.widthPct
+                : 36,
+            heightPct:
+              typeof obj.heightPct === "number" &&
+              Number.isFinite(obj.heightPct)
+                ? obj.heightPct
+                : 11,
+            bgTheme: obj.bgTheme === "dark" ? "dark" : "light",
+            arabic,
+          };
+        })
+        .filter((item): item is BubbleItem => item !== null);
+
+      setPanels((prev) =>
+        prev.map((p) =>
+          p.panelNumber === panelNumber
+            ? {
+                ...p,
+                bubbles: parsedBubbles,
+                status: "done",
+                errorMsg: undefined,
+              }
+            : p
+        )
+      );
+    } catch (err) {
+      if (sessionTokenRef.current !== token) return;
+      if (err instanceof Error && err.name === "AbortError") {
+        setPanels((prev) =>
+          prev.map((p) =>
+            p.panelNumber === panelNumber ? { ...p, status: "idle" } : p
+          )
         );
-        if (!currentPanel || currentPanel.status === "done") {
-          queuedSetRef.current.delete(panelNumber);
-          continue;
-        }
-
+      } else {
         setPanels((prev) =>
           prev.map((p) =>
             p.panelNumber === panelNumber
-              ? { ...p, status: "translating", errorMsg: undefined }
+              ? {
+                  ...p,
+                  status: "error",
+                  errorMsg:
+                    err instanceof Error
+                      ? err.message
+                      : "فشلت ترجمة هذه اللوحة",
+                }
               : p
           )
         );
-
-        const prevPanel = panelsRef.current.find(
-          (p) => p.panelNumber === panelNumber - 1
-        );
-        const contextText = prevPanel?.bubbles
-          .map((b) => b.arabic)
-          .join(" / ")
-          .slice(0, 180);
-
-        const controller = new AbortController();
-        activeAbortRef.current = controller;
-
-        try {
-          const res = await fetch("/api/translate", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: controller.signal,
-            body: JSON.stringify({
-              imageUrl: currentPanel.image,
-              sourceUrl: activeUrl || url,
-              context: contextText || "",
-            }),
-          });
-
-          const data = await res.json().catch(() => ({}));
-          if (sessionTokenRef.current !== token) break;
-
-          if (!res.ok) {
-            throw new Error(data.error || "تعذر ترجمة اللوحة");
-          }
-
-          const rawBubbles: unknown[] = Array.isArray(data.bubbles)
-            ? data.bubbles
-            : [];
-
-          const parsedBubbles: BubbleItem[] = rawBubbles
-            .map((b): BubbleItem | null => {
-              if (!b || typeof b !== "object") return null;
-              const obj = b as Record<string, unknown>;
-              const arabic =
-                typeof obj.arabic === "string" ? cleanArabic(obj.arabic) : "";
-              if (!arabic) return null;
-              return {
-                xPct:
-                  typeof obj.xPct === "number" && Number.isFinite(obj.xPct)
-                    ? obj.xPct
-                    : 50,
-                yPct:
-                  typeof obj.yPct === "number" && Number.isFinite(obj.yPct)
-                    ? obj.yPct
-                    : 50,
-                widthPct:
-                  typeof obj.widthPct === "number" &&
-                  Number.isFinite(obj.widthPct)
-                    ? obj.widthPct
-                    : 36,
-                heightPct:
-                  typeof obj.heightPct === "number" &&
-                  Number.isFinite(obj.heightPct)
-                    ? obj.heightPct
-                    : 11,
-                bgTheme: obj.bgTheme === "dark" ? "dark" : "light",
-                arabic,
-              };
-            })
-            .filter((item): item is BubbleItem => item !== null);
-
-          setPanels((prev) =>
-            prev.map((p) =>
-              p.panelNumber === panelNumber
-                ? {
-                    ...p,
-                    bubbles: parsedBubbles,
-                    status: "done",
-                    errorMsg: undefined,
-                  }
-                : p
-            )
-          );
-        } catch (err) {
-          if (sessionTokenRef.current !== token) break;
-          if (err instanceof Error && err.name === "AbortError") {
-            setPanels((prev) =>
-              prev.map((p) =>
-                p.panelNumber === panelNumber ? { ...p, status: "idle" } : p
-              )
-            );
-          } else {
-            setPanels((prev) =>
-              prev.map((p) =>
-                p.panelNumber === panelNumber
-                  ? {
-                      ...p,
-                      status: "error",
-                      errorMsg:
-                        err instanceof Error
-                          ? err.message
-                          : "فشلت ترجمة هذه اللوحة",
-                    }
-                  : p
-              )
-            );
-          }
-        } finally {
-          queuedSetRef.current.delete(panelNumber);
-          if (activeAbortRef.current === controller) {
-            activeAbortRef.current = null;
-          }
-        }
       }
     } finally {
-      isProcessingQueueRef.current = false;
+      abortControllersRef.current.delete(controller);
+      queuedSetRef.current.delete(panelNumber);
+      activeWorkersRef.current = Math.max(0, activeWorkersRef.current - 1);
+
+      if (
+        sessionTokenRef.current === token &&
+        queueRef.current.length > 0 &&
+        activeWorkersRef.current < MAX_CONCURRENCY
+      ) {
+        void runNextInQueue(token);
+      }
     }
   }, [activeUrl, url]);
 
   const enqueuePanels = useCallback(
-    (panelNumbers: number[], forceRetry = false) => {
+    (panelNumbers: number[], forceRetry = false, prioritize = false) => {
       const token = sessionTokenRef.current;
       let added = false;
 
-      for (const num of panelNumbers) {
+      const ordered = prioritize ? [...panelNumbers].reverse() : panelNumbers;
+
+      for (const num of ordered) {
         const target = panelsRef.current.find((p) => p.panelNumber === num);
         if (!target) continue;
         if (
@@ -356,7 +294,6 @@ export default function WisalReaderPage() {
         ) {
           continue;
         }
-        if (queuedSetRef.current.has(num)) continue;
 
         if (forceRetry) {
           setPanels((prev) =>
@@ -368,16 +305,34 @@ export default function WisalReaderPage() {
           );
         }
 
+        if (queuedSetRef.current.has(num)) {
+          if (prioritize) {
+            queueRef.current = [
+              num,
+              ...queueRef.current.filter((item) => item !== num),
+            ];
+            added = true;
+          }
+          continue;
+        }
+
         queuedSetRef.current.add(num);
-        queueRef.current.push(num);
+        if (prioritize) {
+          queueRef.current.unshift(num);
+        } else {
+          queueRef.current.push(num);
+        }
         added = true;
       }
 
       if (added) {
-        void processQueue(token);
+        const slots = Math.max(0, MAX_CONCURRENCY - activeWorkersRef.current);
+        for (let i = 0; i < slots; i++) {
+          void runNextInQueue(token);
+        }
       }
     },
-    [processQueue]
+    [runNextInQueue]
   );
 
   useEffect(() => {
@@ -385,17 +340,24 @@ export default function WisalReaderPage() {
 
     const observer = new IntersectionObserver(
       (entries) => {
-        const toQueue: number[] = [];
+        const visibleNums: number[] = [];
+        const aheadNums: number[] = [];
+
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
           const attr = entry.target.getAttribute("data-panel-number");
           const pNum = attr ? Number(attr) : NaN;
           if (Number.isFinite(pNum) && pNum > 0) {
-            toQueue.push(pNum, pNum + 1, pNum + 2);
+            visibleNums.push(pNum);
+            aheadNums.push(pNum + 1, pNum + 2);
           }
         }
-        if (toQueue.length > 0) {
-          enqueuePanels(toQueue);
+
+        if (aheadNums.length > 0) {
+          enqueuePanels(aheadNums, false, false);
+        }
+        if (visibleNums.length > 0) {
+          enqueuePanels(visibleNums, false, true);
         }
       },
       {
@@ -496,7 +458,7 @@ export default function WisalReaderPage() {
 
       if (autoTranslate) {
         const firstBatch = [1, 2, 3].filter((n) => n <= initialPanels.length);
-        enqueuePanels(firstBatch);
+        enqueuePanels(firstBatch, false, true);
       }
     } catch (err) {
       if (sessionTokenRef.current !== currentToken) return;
@@ -533,52 +495,14 @@ export default function WisalReaderPage() {
   }, [panels]);
 
   return (
-    <main dir="rtl" className="relative min-h-screen bg-[#0c0b10] text-white">
-      <SakuraPetals />
-
-      <header className="relative z-10 border-b border-white/10 px-6 py-5">
-        <div className="mx-auto flex max-w-5xl items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="rounded-xl bg-purple-600 p-2.5">
-              <Languages size={23} />
-            </div>
-            <div>
-              <h1 className="text-2xl font-bold tracking-wide">وِصال</h1>
-              <p className="text-xs text-gray-400">عالم المانهوا بلغتك</p>
-            </div>
-          </div>
-
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/30 bg-purple-500/10 px-4 py-2 text-xs text-purple-300">
-            <ScanText size={14} />
-            قارئ متصل وترجمة ذكية
-          </span>
-        </div>
-      </header>
-
-      <section className="relative z-10 mx-auto max-w-3xl px-5 pb-20 pt-16 md:pt-20">
-        <div className="mb-9 text-center">
-          <div className="mb-5 inline-flex items-center rounded-full border border-purple-500/30 bg-purple-500/10 px-4 py-2 text-sm text-purple-300">
-            <Sparkles size={16} className="ml-2" />
-            الفصل كامل وترجمة داخل الفقاعات
-          </div>
-
-          <h2 className="mb-4 text-4xl font-extrabold leading-tight md:text-5xl">
-            قصتك المفضلة،
-            <span className="block text-purple-400">بلغتك أنت.</span>
-          </h2>
-
-          <p className="mx-auto max-w-xl leading-8 text-gray-400">
-            يُفتح الفصل بالكامل في شريط متصل فوراً، وتُترجم اللوحات بذكاء
-            أثناء القراءة داخل الفقاعات الفاتحة والداكنة.
-          </p>
-        </div>
-
-        <div className="rounded-3xl border border-white/10 bg-[#17151e]/95 p-5 shadow-2xl md:p-7">
+    <main dir="rtl" className="min-h-screen bg-black text-white">
+      <section className="mx-auto max-w-3xl px-4 py-8 md:px-6 md:py-12">
+        <div className="rounded-3xl border border-white/10 bg-black p-5 md:p-6">
           <label className="mb-3 block text-sm font-semibold text-gray-200">
-            رابط الفصل من موقع المانهوا
+            رابط الفصل
           </label>
 
-          <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-[#0e0d13] px-4 py-4 focus-within:border-purple-500">
+          <div className="flex items-center gap-3 rounded-2xl border border-white/15 bg-black px-4 py-3.5 focus-within:border-purple-500">
             <LinkIcon className="shrink-0 text-purple-400" size={20} />
             <input
               value={url}
@@ -586,7 +510,7 @@ export default function WisalReaderPage() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") void openChapter();
               }}
-              placeholder="https://mangadex.org/chapter/... أو رابط الفصل"
+              placeholder="https://..."
               className="w-full bg-transparent text-sm text-white outline-none placeholder:text-gray-600"
               dir="ltr"
             />
@@ -595,39 +519,39 @@ export default function WisalReaderPage() {
           <button
             onClick={() => void openChapter()}
             disabled={loadingChapter}
-            className="mt-5 flex w-full items-center justify-center gap-3 rounded-2xl bg-purple-600 py-4 font-bold transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60"
+            className="mt-4 flex w-full items-center justify-center gap-3 rounded-2xl bg-purple-600 py-3.5 font-bold transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {loadingChapter ? (
               <>
                 <Loader2 className="animate-spin" size={20} />
-                جارٍ تحميل الفصل كامل...
+                جارٍ تحميل الفصل...
               </>
             ) : (
               <>
                 <BookOpen size={20} />
-                فتح الفصل الكامل
+                فتح الفصل
               </>
             )}
           </button>
 
           {error && (
-            <p className="mt-4 rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-center text-sm text-red-300">
+            <p className="mt-4 rounded-xl border border-red-500/25 bg-red-950/40 p-3 text-center text-sm text-red-300">
               {error}
             </p>
           )}
         </div>
 
         {chapterReady && panels.length > 0 && (
-          <section className="mt-8 rounded-3xl border border-white/10 bg-[#17151e]/95 p-4 shadow-2xl md:p-7">
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5">
+          <section className="mt-6 rounded-3xl border border-white/10 bg-black p-4 md:p-6">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
               <div>
                 <div className="flex items-center gap-2.5">
-                  <BookOpen className="text-purple-400" size={22} />
-                  <h3 className="text-xl font-bold">{chapterTitle}</h3>
+                  <BookOpen className="text-purple-400" size={20} />
+                  <h1 className="text-lg font-bold">{chapterTitle}</h1>
                 </div>
 
                 <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-400">
-                  <span>المصدر: {sourceDomain || "موقع المانهوا"}</span>
+                  <span>{sourceDomain || "المصدر"}</span>
                   <span>•</span>
                   <span>{stats.total} لوحة</span>
                   <span>•</span>
@@ -639,7 +563,7 @@ export default function WisalReaderPage() {
                       href={activeUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0e0d13] px-2.5 py-1 text-purple-300 transition hover:border-purple-500/40"
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-black px-2.5 py-1 text-purple-300 transition hover:border-purple-500/40"
                     >
                       المصدر الأصلي
                       <ExternalLink size={12} />
@@ -658,13 +582,13 @@ export default function WisalReaderPage() {
                         .filter((p) => p.status === "idle")
                         .slice(0, 4)
                         .map((p) => p.panelNumber);
-                      enqueuePanels(pending);
+                      enqueuePanels(pending, false, true);
                     }
                   }}
                   className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
                     autoTranslate
-                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                      : "border-white/15 bg-[#0e0d13] text-gray-300 hover:border-purple-500/40"
+                      ? "border-emerald-500/40 bg-emerald-950/40 text-emerald-200"
+                      : "border-white/15 bg-black text-gray-300 hover:border-purple-500/40"
                   }`}
                 >
                   <Play size={14} />
@@ -677,7 +601,8 @@ export default function WisalReaderPage() {
                   onClick={() =>
                     enqueuePanels(
                       panels.map((p) => p.panelNumber),
-                      true
+                      true,
+                      false
                     )
                   }
                   className="flex items-center gap-1.5 rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-purple-500"
@@ -688,7 +613,7 @@ export default function WisalReaderPage() {
 
                 <button
                   onClick={() => setShowOverlays((prev) => !prev)}
-                  className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#0e0d13] px-3.5 py-2 text-xs font-semibold text-gray-200 transition hover:border-purple-500/40"
+                  className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-black px-3.5 py-2 text-xs font-semibold text-gray-200 transition hover:border-purple-500/40"
                 >
                   {showOverlays ? (
                     <>
@@ -705,7 +630,7 @@ export default function WisalReaderPage() {
               </div>
             </div>
 
-            <div className="mx-auto mb-8 w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-[#0e0d13] shadow-xl">
+            <div className="mx-auto mb-6 w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-black">
               <div className="flex flex-col items-center gap-0">
                 {panels.map((panel) => {
                   const isDarkBg = (theme: BgTheme) => theme === "dark";
@@ -721,7 +646,7 @@ export default function WisalReaderPage() {
                           panelElementsRef.current.delete(panel.panelNumber);
                         }
                       }}
-                      className="relative w-full overflow-hidden bg-[#0e0d13]"
+                      className="relative w-full overflow-hidden bg-black"
                     >
                       <img
                         src={panel.image}
@@ -732,7 +657,7 @@ export default function WisalReaderPage() {
                       />
 
                       {panel.status === "translating" && (
-                        <div className="pointer-events-none absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#121018]/90 px-3 py-1 text-[11px] font-medium text-purple-200 shadow-md">
+                        <div className="pointer-events-none absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/90 px-3 py-1 text-[11px] font-medium text-purple-200">
                           <Loader2
                             size={12}
                             className="animate-spin text-purple-300"
@@ -742,10 +667,12 @@ export default function WisalReaderPage() {
                       )}
 
                       {panel.status === "error" && (
-                        <div className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-[#1a1412]/95 px-3 py-1 text-[11px] text-amber-200 shadow-md">
+                        <div className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-black/95 px-3 py-1 text-[11px] text-amber-200">
                           <span>تعذرت ترجمة اللوحة</span>
                           <button
-                            onClick={() => enqueuePanels([panel.panelNumber], true)}
+                            onClick={() =>
+                              enqueuePanels([panel.panelNumber], true, true)
+                            }
                             className="rounded-full bg-amber-500/20 px-2 py-0.5 font-bold text-amber-100 hover:bg-amber-500/30"
                           >
                             إعادة
@@ -822,10 +749,6 @@ export default function WisalReaderPage() {
             </div>
           </section>
         )}
-
-        <div className="mt-12 text-center text-xs text-gray-600">
-          وِصال © 2026 — صُنع لعشاق المانهوا
-        </div>
       </section>
     </main>
   );
