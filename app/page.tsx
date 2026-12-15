@@ -1,7 +1,12 @@
-
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Link as LinkIcon,
   ArrowLeft,
@@ -48,7 +53,7 @@ interface SnowPetal {
 }
 
 const MAX_CONCURRENCY = 1;
-const MAX_CONTEXT_LENGTH = 1200;
+const MAX_CONTEXT_LENGTH = 1800;
 
 const SNOW_PETALS: SnowPetal[] = [
   { id: 1, leftPct: 7, widthPx: 10, heightPx: 15, durationSec: 12.5, delaySec: 0, driftPx: 18, opacity: 0.42, rotateDeg: 18 },
@@ -128,6 +133,14 @@ function clampPct(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
 }
 
+function getArabicFontClass(text: string): string {
+  const len = text.length;
+  if (len > 85) return "text-[10px] sm:text-[11px] leading-[1.3]";
+  if (len > 50) return "text-[11px] sm:text-xs leading-[1.35]";
+  if (len > 24) return "text-xs sm:text-[13px] leading-[1.4]";
+  return "text-xs sm:text-sm leading-[1.4]";
+}
+
 export default function WisalReaderPage() {
   const [url, setUrl] = useState("");
   const [activeUrl, setActiveUrl] = useState("");
@@ -151,7 +164,6 @@ export default function WisalReaderPage() {
   const sessionTokenRef = useRef(0);
   const abortControllersRef = useRef(new Set<AbortController>());
 
-  // تحديث الحالة والمرجع معًا حتى لا تستخدم الترجمة بيانات قديمة.
   const commitPanels = useCallback(
     (updater: (current: PanelState[]) => PanelState[]) => {
       const updated = updater(panelsRef.current);
@@ -184,214 +196,218 @@ export default function WisalReaderPage() {
   // محرك الترجمة المتسلسل
   // ==================================================
 
-  const runNextInQueue = useCallback(async (token: number) => {
-    if (sessionTokenRef.current !== token) return;
-    if (activeWorkersRef.current >= MAX_CONCURRENCY) return;
+  const runNextInQueue = useCallback(
+    async (token: number) => {
+      if (sessionTokenRef.current !== token) return;
+      if (activeWorkersRef.current >= MAX_CONCURRENCY) return;
 
-    const nextPanelNumber = queueRef.current[0];
+      const nextPanelNumber = queueRef.current[0];
 
-    if (nextPanelNumber === undefined) return;
+      if (nextPanelNumber === undefined) return;
 
-    // لا تبدأ لوحة لاحقة قبل اكتمال جميع اللوحات السابقة.
-    const hasIncompletePrevious = panelsRef.current.some(
-      (panel) =>
-        panel.panelNumber < nextPanelNumber &&
-        panel.status !== "done"
-    );
-
-    // إذا كانت هناك لوحة سابقة فاشلة، يتوقف الطابور حتى إعادة محاولتها.
-    if (hasIncompletePrevious) return;
-
-    const panelNumber = queueRef.current.shift();
-
-    if (panelNumber === undefined) return;
-
-    const currentPanel = panelsRef.current.find(
-      (panel) => panel.panelNumber === panelNumber
-    );
-
-    if (!currentPanel || currentPanel.status === "done") {
-      queuedSetRef.current.delete(panelNumber);
-
-      if (queueRef.current.length > 0) {
-        void runNextInQueue(token);
-      }
-
-      return;
-    }
-
-    activeWorkersRef.current += 1;
-
-    commitPanels((current) =>
-      current.map((panel) =>
-        panel.panelNumber === panelNumber
-          ? {
-              ...panel,
-              status: "translating",
-              errorMsg: undefined,
-            }
-          : panel
-      )
-    );
-
-    // جمع سياق جميع اللوحات السابقة المكتملة، وليس اللوحة السابقة فقط.
-    const previousPanels = panelsRef.current
-      .filter(
+      const hasIncompletePrevious = panelsRef.current.some(
         (panel) =>
-          panel.panelNumber < panelNumber &&
-          panel.status === "done"
-      )
-      .sort((a, b) => a.panelNumber - b.panelNumber);
+          panel.panelNumber < nextPanelNumber &&
+          panel.status !== "done"
+      );
 
-    const contextText = previousPanels
-      .map((panel) => {
-        const dialogue = panel.bubbles
-          .map((bubble) => bubble.arabic)
-          .filter(Boolean)
-          .join(" / ");
+      if (hasIncompletePrevious) return;
 
-        return dialogue
-          ? `اللوحة ${panel.panelNumber}: ${dialogue}`
-          : "";
-      })
-      .filter(Boolean)
-      .join("\n")
-      .slice(-MAX_CONTEXT_LENGTH);
+      const panelNumber = queueRef.current.shift();
 
-    const controller = new AbortController();
-    abortControllersRef.current.add(controller);
+      if (panelNumber === undefined) return;
 
-    try {
-      const res = await fetch("/api/translate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          imageUrl: currentPanel.image,
-          sourceUrl: sourceUrlRef.current || activeUrl || url,
-          context: contextText,
-        }),
-      });
+      const currentPanel = panelsRef.current.find(
+        (panel) => panel.panelNumber === panelNumber
+      );
 
-      const data = await res.json().catch(() => ({}));
+      if (!currentPanel || currentPanel.status === "done") {
+        queuedSetRef.current.delete(panelNumber);
 
-      if (sessionTokenRef.current !== token) return;
+        if (queueRef.current.length > 0) {
+          void runNextInQueue(token);
+        }
 
-      if (!res.ok) {
-        throw new Error(data.error || "تعذر ترجمة اللوحة");
+        return;
       }
 
-      const rawBubbles: unknown[] = Array.isArray(data.bubbles)
-        ? data.bubbles
-        : [];
+      activeWorkersRef.current += 1;
 
-      const parsedBubbles: BubbleItem[] = rawBubbles
-        .map((bubble): BubbleItem | null => {
-          if (!bubble || typeof bubble !== "object") return null;
-
-          const obj = bubble as Record<string, unknown>;
-
-          const arabic =
-            typeof obj.arabic === "string"
-              ? cleanArabic(obj.arabic)
-              : "";
-
-          if (!arabic) return null;
-
-          return {
-            xPct:
-              typeof obj.xPct === "number" &&
-              Number.isFinite(obj.xPct)
-                ? clampPct(obj.xPct, 5, 95)
-                : 50,
-
-            yPct:
-              typeof obj.yPct === "number" &&
-              Number.isFinite(obj.yPct)
-                ? clampPct(obj.yPct, 5, 95)
-                : 50,
-
-            widthPct:
-              typeof obj.widthPct === "number" &&
-              Number.isFinite(obj.widthPct)
-                ? clampPct(obj.widthPct, 14, 85)
-                : 36,
-
-            heightPct:
-              typeof obj.heightPct === "number" &&
-              Number.isFinite(obj.heightPct)
-                ? clampPct(obj.heightPct, 6, 40)
-                : 11,
-
-            bgTheme: obj.bgTheme === "dark" ? "dark" : "light",
-            arabic,
-          };
-        })
-        .filter((item): item is BubbleItem => item !== null);
-
-      if (sessionTokenRef.current !== token) return;
-
-      // حفظ النتيجة فورًا في المرجع قبل بدء اللوحة التالية.
       commitPanels((current) =>
         current.map((panel) =>
           panel.panelNumber === panelNumber
             ? {
                 ...panel,
-                bubbles: parsedBubbles,
-                status: "done",
+                status: "translating",
                 errorMsg: undefined,
               }
             : panel
         )
       );
-    } catch (err) {
-      if (sessionTokenRef.current !== token) return;
 
-      if (err instanceof Error && err.name === "AbortError") {
-        commitPanels((current) =>
-          current.map((panel) =>
-            panel.panelNumber === panelNumber
-              ? { ...panel, status: "idle" }
-              : panel
-          )
-        );
-      } else {
+      const previousPanels = panelsRef.current
+        .filter(
+          (panel) =>
+            panel.panelNumber < panelNumber &&
+            panel.status === "done"
+        )
+        .sort((a, b) => a.panelNumber - b.panelNumber);
+
+      const contextText = previousPanels
+        .map((panel) => {
+          const dialogue = panel.bubbles
+            .map((bubble) => bubble.arabic)
+            .filter(Boolean)
+            .join(" / ");
+
+          return dialogue
+            ? `اللوحة ${panel.panelNumber}: ${dialogue}`
+            : "";
+        })
+        .filter(Boolean)
+        .join("\n")
+        .slice(-MAX_CONTEXT_LENGTH);
+
+      const controller = new AbortController();
+      abortControllersRef.current.add(controller);
+
+      try {
+        const res = await fetch("/api/translate", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            imageUrl: currentPanel.image,
+            sourceUrl: sourceUrlRef.current || activeUrl || url,
+            context: contextText,
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+
+        if (sessionTokenRef.current !== token) return;
+
+        if (!res.ok) {
+          throw new Error(data.error || "تعذر ترجمة اللوحة");
+        }
+
+        const rawBubbles: unknown[] = Array.isArray(data.bubbles)
+          ? data.bubbles
+          : [];
+
+        const parsedBubbles: BubbleItem[] = rawBubbles
+          .map((bubble): BubbleItem | null => {
+            if (!bubble || typeof bubble !== "object") return null;
+
+            const obj = bubble as Record<string, unknown>;
+
+            const arabic =
+              typeof obj.arabic === "string"
+                ? cleanArabic(obj.arabic)
+                : "";
+
+            if (!arabic) return null;
+
+            const widthPct =
+              typeof obj.widthPct === "number" &&
+              Number.isFinite(obj.widthPct)
+                ? clampPct(obj.widthPct, 12, 82)
+                : 34;
+
+            const heightPct =
+              typeof obj.heightPct === "number" &&
+              Number.isFinite(obj.heightPct)
+                ? clampPct(obj.heightPct, 5, 36)
+                : 11;
+
+            const halfW = widthPct / 2;
+            const halfH = heightPct / 2;
+
+            const xPct =
+              typeof obj.xPct === "number" &&
+              Number.isFinite(obj.xPct)
+                ? clampPct(obj.xPct, halfW + 1, 99 - halfW)
+                : 50;
+
+            const yPct =
+              typeof obj.yPct === "number" &&
+              Number.isFinite(obj.yPct)
+                ? clampPct(obj.yPct, halfH + 1, 99 - halfH)
+                : 50;
+
+            return {
+              xPct,
+              yPct,
+              widthPct,
+              heightPct,
+              bgTheme: obj.bgTheme === "dark" ? "dark" : "light",
+              arabic,
+            };
+          })
+          .filter((item): item is BubbleItem => item !== null);
+
+        if (sessionTokenRef.current !== token) return;
+
         commitPanels((current) =>
           current.map((panel) =>
             panel.panelNumber === panelNumber
               ? {
                   ...panel,
-                  status: "error",
-                  errorMsg:
-                    err instanceof Error
-                      ? err.message
-                      : "فشلت ترجمة هذه اللوحة",
+                  bubbles: parsedBubbles,
+                  status: "done",
+                  errorMsg: undefined,
                 }
               : panel
           )
         );
+      } catch (err) {
+        if (sessionTokenRef.current !== token) return;
+
+        if (err instanceof Error && err.name === "AbortError") {
+          commitPanels((current) =>
+            current.map((panel) =>
+              panel.panelNumber === panelNumber
+                ? { ...panel, status: "idle" }
+                : panel
+            )
+          );
+        } else {
+          commitPanels((current) =>
+            current.map((panel) =>
+              panel.panelNumber === panelNumber
+                ? {
+                    ...panel,
+                    status: "error",
+                    errorMsg:
+                      err instanceof Error
+                        ? err.message
+                        : "فشلت ترجمة هذه اللوحة",
+                  }
+                : panel
+            )
+          );
+        }
+      } finally {
+        abortControllersRef.current.delete(controller);
+
+        if (sessionTokenRef.current !== token) return;
+
+        queuedSetRef.current.delete(panelNumber);
+
+        activeWorkersRef.current = Math.max(
+          0,
+          activeWorkersRef.current - 1
+        );
+
+        if (queueRef.current.length > 0) {
+          void runNextInQueue(token);
+        }
       }
-    } finally {
-      abortControllersRef.current.delete(controller);
-
-      // لا نسمح لطلب من فصل قديم بتغيير عداد أو طابور الفصل الجديد.
-      if (sessionTokenRef.current !== token) return;
-
-      queuedSetRef.current.delete(panelNumber);
-
-      activeWorkersRef.current = Math.max(
-        0,
-        activeWorkersRef.current - 1
-      );
-
-      // ننتقل للوحة التالية فقط بعد انتهاء الحالية بنجاح.
-      if (queueRef.current.length > 0) {
-        void runNextInQueue(token);
-      }
-    }
-  }, [activeUrl, url, commitPanels]);
+    },
+    [activeUrl, url, commitPanels]
+  );
 
   // ==================================================
   // تنظيم طابور الترجمة وإعادة المحاولة
@@ -411,13 +427,11 @@ export default function WisalReaderPage() {
 
       if (requested.length === 0) return;
 
-      // الأولوية للترتيب الصحيح حتى لو طلب المستخدم لوحة متأخرة أولًا.
       void prioritize;
 
       const maxRequested = Math.max(...requested);
       const requestedSet = new Set(requested);
 
-      // إعادة ضبط اللوحات المطلوبة قبل إضافتها للطابور.
       if (forceRetry) {
         commitPanels((current) =>
           current.map((panel) =>
@@ -436,7 +450,6 @@ export default function WisalReaderPage() {
 
       let added = false;
 
-      // نضيف كل اللوحات السابقة غير المكتملة حتى لا نتجاوز أي لوحة.
       for (let number = 1; number <= maxRequested; number++) {
         const target = panelsRef.current.find(
           (panel) => panel.panelNumber === number
@@ -444,10 +457,8 @@ export default function WisalReaderPage() {
 
         if (!target) continue;
 
-        // لا نكرر طلب لوحة تعمل حاليًا.
         if (target.status === "translating") continue;
 
-        // لا نعيد ترجمة لوحة مكتملة إلا إذا طلب المستخدم ذلك صراحة.
         if (
           target.status === "done" &&
           !(forceRetry && requestedSet.has(number))
@@ -462,7 +473,6 @@ export default function WisalReaderPage() {
         added = true;
       }
 
-      // ترتيب الطابور تصاعديًا دائمًا.
       queueRef.current.sort((a, b) => a - b);
 
       if (
@@ -671,7 +681,7 @@ export default function WisalReaderPage() {
 
       window.scrollTo({
         top: 0,
-        behavior: "auto",
+        behavior: "smooth",
       });
 
       return;
@@ -679,7 +689,7 @@ export default function WisalReaderPage() {
 
     window.scrollTo({
       top: 0,
-      behavior: "auto",
+      behavior: "smooth",
     });
 
     await openChapter(candidate);
@@ -705,11 +715,15 @@ export default function WisalReaderPage() {
       (panel) => panel.status === "translating"
     ).length;
 
+    const progressPct =
+      total > 0 ? Math.round((translatedPanels / total) * 100) : 0;
+
     return {
       total,
       translatedPanels,
       totalBubbles,
       activeCount,
+      progressPct,
     };
   }, [panels]);
 
@@ -720,7 +734,7 @@ export default function WisalReaderPage() {
   return (
     <main
       dir="rtl"
-      className="relative min-h-screen overflow-x-hidden bg-black text-white"
+      className="relative min-h-screen overflow-x-hidden bg-black text-white selection:bg-purple-500/30 selection:text-purple-100"
     >
       <style jsx global>{`
         @keyframes snowPetalFall {
@@ -737,6 +751,28 @@ export default function WisalReaderPage() {
           }
         }
 
+        @keyframes softFadeUp {
+          0% {
+            opacity: 0;
+            transform: translateY(10px);
+          }
+          100% {
+            opacity: 1;
+            transform: translateY(0);
+          }
+        }
+
+        @keyframes bubblePopIn {
+          0% {
+            opacity: 0;
+            transform: translate(-50%, -46%) scale(0.97);
+          }
+          100% {
+            opacity: 1;
+            transform: translate(-50%, -50%) scale(1);
+          }
+        }
+
         .snow-petal {
           animation-name: snowPetalFall;
           animation-timing-function: linear;
@@ -744,9 +780,40 @@ export default function WisalReaderPage() {
           will-change: transform;
         }
 
+        .wisal-smooth-card {
+          animation: softFadeUp 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+          transition:
+            border-color 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+            box-shadow 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+            background-color 0.25s ease;
+        }
+
+        .wisal-btn-smooth {
+          transition:
+            transform 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+            background-color 0.2s ease,
+            border-color 0.2s ease,
+            box-shadow 0.25s ease,
+            opacity 0.2s ease;
+        }
+
+        .wisal-btn-smooth:active:not(:disabled) {
+          transform: scale(0.985);
+        }
+
+        .wisal-bubble-smooth {
+          animation: bubblePopIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+          box-shadow: 0 3px 12px rgba(0, 0, 0, 0.22);
+        }
+
         @media (prefers-reduced-motion: reduce) {
+          .snow-petal,
+          .wisal-smooth-card,
+          .wisal-bubble-smooth {
+            animation: none !important;
+            transition: none !important;
+          }
           .snow-petal {
-            animation: none;
             display: none;
           }
         }
@@ -800,8 +867,8 @@ export default function WisalReaderPage() {
 
       <section className="relative z-10 mx-auto max-w-3xl px-4 py-8 md:px-6 md:py-12">
         {/* أيقونة وعنوان في الوسط */}
-        <header className="mb-6 flex flex-col items-center justify-center text-center">
-          <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-pink-400/30 bg-pink-500/10 text-pink-300 shadow-[0_0_25px_rgba(244,114,182,0.18)]">
+        <header className="wisal-smooth-card mb-6 flex flex-col items-center justify-center text-center">
+          <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-pink-400/30 bg-pink-500/10 text-pink-300 shadow-[0_0_28px_rgba(244,114,182,0.2)] transition-transform duration-300 hover:scale-105">
             <Sparkles size={26} />
           </div>
 
@@ -810,14 +877,14 @@ export default function WisalReaderPage() {
           </h1>
         </header>
 
-        <div className="rounded-3xl border border-white/10 bg-black/85 p-5 backdrop-blur-xs md:p-6">
+        <div className="wisal-smooth-card rounded-3xl border border-white/10 bg-black/85 p-5 shadow-[0_14px_40px_-15px_rgba(147,51,234,0.2)] backdrop-blur-xs md:p-6">
           <label className="mb-3 block text-sm font-semibold text-gray-200">
             رابط الفصل
           </label>
 
-          <div className="flex items-center gap-3 rounded-2xl border border-white/15 bg-black px-4 py-3.5 focus-within:border-purple-500">
+          <div className="flex items-center gap-3 rounded-2xl border border-white/15 bg-black px-4 py-3.5 transition-all duration-200 focus-within:border-purple-400/80 focus-within:shadow-[0_0_0_3px_rgba(168,85,247,0.16)]">
             <LinkIcon
-              className="shrink-0 text-purple-400"
+              className="shrink-0 text-purple-400 transition-colors"
               size={20}
             />
 
@@ -836,7 +903,7 @@ export default function WisalReaderPage() {
           <button
             onClick={() => void openChapter()}
             disabled={loadingChapter}
-            className="mt-4 flex w-full items-center justify-center gap-3 rounded-2xl bg-purple-600 py-3.5 font-bold transition hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60"
+            className="wisal-btn-smooth mt-4 flex w-full items-center justify-center gap-3 rounded-2xl bg-purple-600 py-3.5 font-bold shadow-[0_8px_24px_-6px_rgba(147,51,234,0.55)] hover:bg-purple-500 disabled:cursor-not-allowed disabled:opacity-60 disabled:shadow-none"
           >
             {loadingChapter ? (
               <>
@@ -852,118 +919,128 @@ export default function WisalReaderPage() {
           </button>
 
           {error && (
-            <p className="mt-4 rounded-xl border border-red-500/25 bg-red-950/40 p-3 text-center text-sm text-red-300">
+            <p className="wisal-smooth-card mt-4 rounded-xl border border-red-500/25 bg-red-950/40 p-3 text-center text-sm text-red-300">
               {error}
             </p>
           )}
         </div>
 
         {chapterReady && panels.length > 0 && (
-          <section className="mt-6 rounded-3xl border border-white/10 bg-black/85 p-4 backdrop-blur-xs md:p-6">
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
-              <div>
-                <div className="flex items-center gap-2.5">
-                  <BookOpen
-                    className="text-purple-400"
-                    size={20}
-                  />
+          <section className="wisal-smooth-card mt-6 rounded-3xl border border-white/10 bg-black/85 p-4 shadow-[0_18px_45px_-18px_rgba(0,0,0,0.85)] backdrop-blur-xs md:p-6">
+            <div className="mb-5 border-b border-white/10 pb-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2.5">
+                    <BookOpen
+                      className="text-purple-400"
+                      size={20}
+                    />
 
-                  <h2 className="text-lg font-bold">
-                    {chapterTitle}
-                  </h2>
+                    <h2 className="text-lg font-bold">
+                      {chapterTitle}
+                    </h2>
+                  </div>
+
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-400">
+                    <span>{sourceDomain || "المصدر"}</span>
+                    <span>•</span>
+                    <span>{stats.total} لوحة</span>
+                    <span>•</span>
+
+                    <span>
+                      مترجم: {stats.translatedPanels}/{stats.total} ({stats.totalBubbles} فقاعة)
+                    </span>
+
+                    {activeUrl && (
+                      <a
+                        href={activeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="wisal-btn-smooth inline-flex items-center gap-1 rounded-lg border border-white/10 bg-black px-2.5 py-1 text-purple-300 hover:border-purple-500/40 hover:text-purple-200"
+                      >
+                        المصدر الأصلي
+                        <ExternalLink size={12} />
+                      </a>
+                    )}
+                  </div>
                 </div>
 
-                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-400">
-                  <span>{sourceDomain || "المصدر"}</span>
-                  <span>•</span>
-                  <span>{stats.total} لوحة</span>
-                  <span>•</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => {
+                      const nextAuto = !autoTranslate;
 
-                  <span>
-                    مترجم: {stats.translatedPanels}/{stats.total} ({stats.totalBubbles} فقاعة)
-                  </span>
+                      setAutoTranslate(nextAuto);
 
-                  {activeUrl && (
-                    <a
-                      href={activeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-black px-2.5 py-1 text-purple-300 transition hover:border-purple-500/40"
-                    >
-                      المصدر الأصلي
-                      <ExternalLink size={12} />
-                    </a>
-                  )}
+                      if (nextAuto) {
+                        const pending = panels
+                          .filter(
+                            (panel) =>
+                              panel.status === "idle" ||
+                              panel.status === "error"
+                          )
+                          .slice(0, 4)
+                          .map((panel) => panel.panelNumber);
+
+                        enqueuePanels(pending, false, true);
+                      }
+                    }}
+                    className={`wisal-btn-smooth flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold ${
+                      autoTranslate
+                        ? "border-emerald-500/40 bg-emerald-950/40 text-emerald-200 shadow-[0_0_16px_-6px_rgba(16,185,129,0.45)]"
+                        : "border-white/15 bg-black text-gray-300 hover:border-purple-500/40"
+                    }`}
+                  >
+                    <Play size={14} />
+
+                    {autoTranslate
+                      ? "الترجمة التلقائية: مفعلة"
+                      : "الترجمة التلقائية: متوقفة"}
+                  </button>
+
+                  <button
+                    onClick={() =>
+                      enqueuePanels(
+                        panels.map((panel) => panel.panelNumber),
+                        true,
+                        false
+                      )
+                    }
+                    className="wisal-btn-smooth flex items-center gap-1.5 rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-bold text-white shadow-[0_6px_18px_-6px_rgba(147,51,234,0.65)] hover:bg-purple-500"
+                  >
+                    <RotateCcw size={14} />
+                    ترجمة الفصل كاملاً
+                  </button>
+
+                  <button
+                    onClick={() => setShowOverlays((prev) => !prev)}
+                    className="wisal-btn-smooth flex items-center gap-1.5 rounded-xl border border-white/15 bg-black px-3.5 py-2 text-xs font-semibold text-gray-200 hover:border-purple-500/40"
+                  >
+                    {showOverlays ? (
+                      <>
+                        <EyeOff size={14} />
+                        إخفاء الترجمة
+                      </>
+                    ) : (
+                      <>
+                        <Eye size={14} />
+                        إظهار الترجمة
+                      </>
+                    )}
+                  </button>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  onClick={() => {
-                    const nextAuto = !autoTranslate;
-
-                    setAutoTranslate(nextAuto);
-
-                    if (nextAuto) {
-                      const pending = panels
-                        .filter(
-                          (panel) =>
-                            panel.status === "idle" ||
-                            panel.status === "error"
-                        )
-                        .slice(0, 4)
-                        .map((panel) => panel.panelNumber);
-
-                      enqueuePanels(pending, false, true);
-                    }
-                  }}
-                  className={`flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
-                    autoTranslate
-                      ? "border-emerald-500/40 bg-emerald-950/40 text-emerald-200"
-                      : "border-white/15 bg-black text-gray-300 hover:border-purple-500/40"
-                  }`}
-                >
-                  <Play size={14} />
-
-                  {autoTranslate
-                    ? "الترجمة التلقائية: مفعلة"
-                    : "الترجمة التلقائية: متوقفة"}
-                </button>
-
-                <button
-                  onClick={() =>
-                    enqueuePanels(
-                      panels.map((panel) => panel.panelNumber),
-                      true,
-                      false
-                    )
-                  }
-                  className="flex items-center gap-1.5 rounded-xl bg-purple-600 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-purple-500"
-                >
-                  <RotateCcw size={14} />
-                  ترجمة الفصل كاملاً
-                </button>
-
-                <button
-                  onClick={() => setShowOverlays((prev) => !prev)}
-                  className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-black px-3.5 py-2 text-xs font-semibold text-gray-200 transition hover:border-purple-500/40"
-                >
-                  {showOverlays ? (
-                    <>
-                      <EyeOff size={14} />
-                      إخفاء الترجمة
-                    </>
-                  ) : (
-                    <>
-                      <Eye size={14} />
-                      إظهار الترجمة
-                    </>
-                  )}
-                </button>
+              {/* شريط تقدم ناعم لحالة ترجمة الفصل */}
+              <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  style={{ width: `${stats.progressPct}%` }}
+                  className="h-full rounded-full bg-gradient-to-l from-pink-400 via-purple-500 to-purple-600 transition-all duration-500 ease-out"
+                />
               </div>
             </div>
 
-            <div className="mx-auto mb-6 w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-black">
+            <div className="mx-auto mb-6 w-full max-w-2xl overflow-hidden rounded-2xl border border-white/10 bg-black shadow-[0_12px_36px_-12px_rgba(0,0,0,0.9)]">
               <div className="flex flex-col items-center gap-0">
                 {panels.map((panel) => {
                   const isDarkBg = (theme: BgTheme) =>
@@ -996,7 +1073,7 @@ export default function WisalReaderPage() {
                       />
 
                       {panel.status === "translating" && (
-                        <div className="pointer-events-none absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/90 px-3 py-1 text-[11px] font-medium text-purple-200">
+                        <div className="pointer-events-none absolute bottom-3 left-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-purple-400/25 bg-black/90 px-3 py-1 text-[11px] font-medium text-purple-200 shadow-md backdrop-blur-xs">
                           <Loader2
                             size={12}
                             className="animate-spin text-purple-300"
@@ -1006,7 +1083,7 @@ export default function WisalReaderPage() {
                       )}
 
                       {panel.status === "error" && (
-                        <div className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-black/95 px-3 py-1 text-[11px] text-amber-200">
+                        <div className="absolute bottom-3 left-3 z-20 inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-black/95 px-3 py-1 text-[11px] text-amber-200 shadow-md">
                           <span>تعذرت ترجمة اللوحة</span>
 
                           <button
@@ -1017,7 +1094,7 @@ export default function WisalReaderPage() {
                                 true
                               )
                             }
-                            className="rounded-full bg-amber-500/20 px-2 py-0.5 font-bold text-amber-100 hover:bg-amber-500/30"
+                            className="wisal-btn-smooth rounded-full bg-amber-500/20 px-2 py-0.5 font-bold text-amber-100 hover:bg-amber-500/30"
                           >
                             إعادة
                           </button>
@@ -1031,14 +1108,11 @@ export default function WisalReaderPage() {
                         >
                           {panel.bubbles.map((bubble, bIdx) => {
                             const dark = isDarkBg(bubble.bgTheme);
-
-                            const boxWidth = Math.min(
-                              82,
-                              Math.max(16, bubble.widthPct * 1.1)
+                            const boxWidth = clampPct(
+                              bubble.widthPct,
+                              12,
+                              82
                             );
-
-                            const longText =
-                              bubble.arabic.length > 48;
 
                             return (
                               <div
@@ -1047,21 +1121,18 @@ export default function WisalReaderPage() {
                                   left: `${bubble.xPct}%`,
                                   top: `${bubble.yPct}%`,
                                   width: `${boxWidth}%`,
-                                  transform: "translate(-50%, -50%)",
+                                  backgroundColor: dark
+                                    ? "#141414"
+                                    : "#FFFFFF",
                                   color: dark ? "#FFFFFF" : "#111111",
-                                  textShadow: dark
-                                    ? "0 0 5px rgba(0,0,0,0.98), 0 1px 3px rgba(0,0,0,0.98), 0 0 10px rgba(0,0,0,0.85)"
-                                    : "0 0 5px rgba(255,255,255,0.98), 0 1px 3px rgba(255,255,255,0.98), 0 0 10px rgba(255,255,255,0.85)",
                                 }}
-                                className={`absolute flex items-center justify-center px-1.5 py-0.5 text-center font-extrabold leading-snug transition-opacity duration-200 ${
-                                  longText
-                                    ? "text-[11px] sm:text-xs"
-                                    : "text-xs sm:text-sm"
-                                }`}
+                                className={`wisal-bubble-smooth absolute flex min-h-[1.35rem] items-center justify-center rounded-xl px-2 py-1 text-center font-extrabold ${getArabicFontClass(
+                                  bubble.arabic
+                                )}`}
                               >
                                 <span
                                   dir="rtl"
-                                  className="break-words"
+                                  className="block w-full break-words"
                                 >
                                   {bubble.arabic}
                                 </span>
@@ -1090,10 +1161,10 @@ export default function WisalReaderPage() {
 
                   window.scrollTo({
                     top: 0,
-                    behavior: "auto",
+                    behavior: "smooth",
                   });
                 }}
-                className="flex items-center gap-2 rounded-xl border border-white/10 px-5 py-3 text-sm hover:bg-white/5"
+                className="wisal-btn-smooth flex items-center gap-2 rounded-xl border border-white/10 px-5 py-3 text-sm hover:border-white/25 hover:bg-white/5"
               >
                 <ArrowRight size={18} />
                 السابق
@@ -1102,7 +1173,7 @@ export default function WisalReaderPage() {
               <button
                 onClick={() => void handleNextChapter()}
                 disabled={loadingChapter}
-                className="flex items-center gap-2 rounded-xl bg-purple-600 px-5 py-3 text-sm font-bold hover:bg-purple-500 disabled:opacity-60"
+                className="wisal-btn-smooth flex items-center gap-2 rounded-xl bg-purple-600 px-5 py-3 text-sm font-bold shadow-[0_6px_18px_-6px_rgba(147,51,234,0.65)] hover:bg-purple-500 disabled:opacity-60"
               >
                 التالي
                 <ArrowLeft size={18} />
