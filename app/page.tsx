@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -239,7 +240,7 @@ export default function WisalReaderPage() {
         activeAbortRef.current = controller;
 
         try {
-          const res = await fetch("/api/translate-panel", {
+          const res = await fetch("/api/translate", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             signal: controller.signal,
