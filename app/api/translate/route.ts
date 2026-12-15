@@ -1,13 +1,17 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import sharp from "sharp";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 
 export const maxDuration = 60;
 
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
 const OPENAI_TIMEOUT_MS = 30000;
 const GEMINI_TIMEOUT_MS = 20000;
-const IMAGE_TIMEOUT_MS = 10000;
+const IMAGE_TIMEOUT_MS = 12000;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_REDIRECTS = 4;
 
 const GEMINI_MODELS = [
   process.env.GEMINI_MODEL || "gemini-2.5-flash",
@@ -36,13 +40,27 @@ const globalForWisal = globalThis as typeof globalThis & {
   __wisalAssistants?: AssistantKey[];
 };
 
+function getOpenAIKeys(): string[] {
+  return Object.entries(process.env)
+    .filter(
+      ([name, value]) =>
+        /^OPENAI_API_KEY(_\d+)?$/i.test(name) &&
+        typeof value === "string" &&
+        value.trim().length > 0
+    )
+    .sort(([a], [b]) =>
+      a.localeCompare(b, undefined, { numeric: true })
+    )
+    .map(([, value]) => value!.trim());
+}
+
 function getGeminiPool(): AssistantKey[] {
   const keys: string[] = [];
 
   if (process.env.GEMINI_API_KEYS) {
     keys.push(
       ...process.env.GEMINI_API_KEYS.split(",")
-        .map((k) => k.trim())
+        .map((key) => key.trim())
         .filter(Boolean)
     );
   }
@@ -94,7 +112,9 @@ function sanitizeArabic(raw: string): string {
     .trim();
 
   if (!cleaned) return "";
-  if (/^(لا توجد نصوص|no text|none|null)$/i.test(cleaned)) return "";
+  if (/^(لا توجد نصوص|no text|none|null)$/i.test(cleaned)) {
+    return "";
+  }
 
   return cleaned;
 }
@@ -117,113 +137,202 @@ function normalizeBgTheme(raw: unknown): BgTheme {
   return "light";
 }
 
-function deOverlapBubbles(items: BubbleItem[]): BubbleItem[] {
-  const sorted = [...items].sort((a, b) => a.yPct - b.yPct);
-  const placed: BubbleItem[] = [];
+function isPrivateIPv4(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
 
-  for (const item of sorted) {
-    const xPct = clampNum(item.xPct, 5, 95, 50);
-    let yPct = clampNum(item.yPct, 5, 95, 50);
-    const widthPct = clampNum(item.widthPct, 12, 90, 36);
-    const heightPct = clampNum(item.heightPct, 5, 35, 11);
-
-    for (const prev of placed) {
-      const dx = Math.abs(xPct - prev.xPct);
-      const dy = Math.abs(yPct - prev.yPct);
-      const gap = Math.max(9, (heightPct + prev.heightPct) * 0.4);
-
-      if (dx < 25 && dy < gap) {
-        yPct = clampNum(prev.yPct + gap + 1, 5, 95, yPct);
-      }
-    }
-
-    placed.push({
-      xPct: Number(xPct.toFixed(1)),
-      yPct: Number(yPct.toFixed(1)),
-      widthPct: Number(widthPct.toFixed(1)),
-      heightPct: Number(heightPct.toFixed(1)),
-      bgTheme: item.bgTheme,
-      arabic: item.arabic,
-    });
+  if (
+    parts.length !== 4 ||
+    parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
+  ) {
+    return true;
   }
 
-  return placed;
+  const [a, b] = parts;
+
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0) ||
+    (a === 198 && (b === 18 || b === 19))
+  );
 }
 
-function parseBubblesFromResponse(raw: string): BubbleItem[] {
-  const cleaned = raw.replace(/```json|```/gi, "").trim();
+function isPrivateIP(ip: string): boolean {
+  const version = isIP(ip);
 
-  try {
-    const match = cleaned.match(/\[[\s\S]*\]/);
+  if (version === 4) return isPrivateIPv4(ip);
 
-    if (match) {
-      const parsed: unknown = JSON.parse(match[0]);
+  if (version === 6) {
+    const normalized = ip.toLowerCase();
 
-      if (Array.isArray(parsed)) {
-        const items: BubbleItem[] = [];
-
-        parsed.forEach((entry: unknown, idx: number) => {
-          if (!entry || typeof entry !== "object") return;
-
-          const obj = entry as Record<string, unknown>;
-
-          const rawText =
-            typeof obj.arabic === "string"
-              ? obj.arabic
-              : typeof obj.translation === "string"
-              ? obj.translation
-              : typeof obj.text === "string"
-              ? obj.text
-              : "";
-
-          const arabic = sanitizeArabic(rawText);
-
-          if (!arabic) return;
-
-          let xPct = 50;
-          let yPct = Math.min(90, 15 + idx * 17);
-          let widthPct = 36;
-          let heightPct = 11;
-
-          if (Array.isArray(obj.box_2d) && obj.box_2d.length >= 4) {
-            const ymin = Number(obj.box_2d[0]);
-            const xmin = Number(obj.box_2d[1]);
-            const ymax = Number(obj.box_2d[2]);
-            const xmax = Number(obj.box_2d[3]);
-
-            if ([ymin, xmin, ymax, xmax].every(Number.isFinite)) {
-              xPct = clampNum((xmin + xmax) / 20, 5, 95, 50);
-              yPct = clampNum((ymin + ymax) / 20, 5, 95, yPct);
-              widthPct = clampNum(Math.abs(xmax - xmin) / 10, 12, 90, 36);
-              heightPct = clampNum(Math.abs(ymax - ymin) / 10, 5, 35, 11);
-            }
-          } else {
-            xPct = clampNum(obj.xPct ?? obj.x, 5, 95, 50);
-            yPct = clampNum(obj.yPct ?? obj.y, 5, 95, yPct);
-            widthPct = clampNum(obj.widthPct ?? obj.w, 12, 90, 36);
-            heightPct = clampNum(obj.heightPct ?? obj.h, 5, 35, 11);
-          }
-
-          items.push({
-            xPct,
-            yPct,
-            widthPct,
-            heightPct,
-            bgTheme: normalizeBgTheme(
-              obj.bgTheme ?? obj.theme ?? obj.background ?? obj.bg
-            ),
-            arabic,
-          });
-        });
-
-        return deOverlapBubbles(items);
-      }
+    if (
+      normalized === "::" ||
+      normalized === "::1" ||
+      normalized.startsWith("fc") ||
+      normalized.startsWith("fd") ||
+      /^fe[89ab]/.test(normalized)
+    ) {
+      return true;
     }
-  } catch {
-    // Continue to fallback.
+
+    if (normalized.startsWith("::ffff:")) {
+      const mapped = normalized.slice(7);
+      if (isIP(mapped) === 4) return isPrivateIPv4(mapped);
+    }
+
+    return false;
   }
 
-  return [];
+  return true;
+}
+
+async function validateImageUrl(value: string): Promise<URL> {
+  let url: URL;
+
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("رابط صورة اللوحة غير صالح");
+  }
+
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("نوع رابط الصورة غير مسموح");
+  }
+
+  if (url.username || url.password) {
+    throw new Error("رابط الصورة غير صالح");
+  }
+
+  const hostname = url.hostname.toLowerCase();
+
+  if (
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname.endsWith(".local") ||
+    hostname === "metadata.google.internal"
+  ) {
+    throw new Error("لا يمكن تحميل الصور من هذا العنوان");
+  }
+
+  const directIP = isIP(hostname);
+
+  if (directIP) {
+    if (isPrivateIP(hostname)) {
+      throw new Error("عنوان الصورة غير مسموح");
+    }
+  } else {
+    let addresses: { address: string; family: number }[];
+
+    try {
+      addresses = await lookup(hostname, { all: true });
+    } catch {
+      throw new Error("تعذر التحقق من عنوان صورة اللوحة");
+    }
+
+    if (
+      addresses.length === 0 ||
+      addresses.some((entry) => isPrivateIP(entry.address))
+    ) {
+      throw new Error("عنوان الصورة غير مسموح");
+    }
+  }
+
+  return url;
+}
+
+async function readImageWithLimit(response: Response): Promise<Buffer> {
+  const contentLength = Number(response.headers.get("content-length") || 0);
+
+  if (contentLength > MAX_IMAGE_BYTES) {
+    throw new Error("حجم صورة اللوحة كبير جدًا");
+  }
+
+  if (!response.body) {
+    throw new Error("تعذر قراءة صورة اللوحة");
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+      if (!value) continue;
+
+      total += value.byteLength;
+
+      if (total > MAX_IMAGE_BYTES) {
+        await reader.cancel();
+        throw new Error("حجم صورة اللوحة كبير جدًا");
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks);
+}
+
+async function fetchImageSafely(
+  initialUrl: string,
+  sourceUrl?: string
+): Promise<Buffer> {
+  let currentUrl = initialUrl;
+
+  for (let attempt = 0; attempt <= MAX_REDIRECTS; attempt++) {
+    const safeUrl = await validateImageUrl(currentUrl);
+
+    const response = await fetch(safeUrl.toString(), {
+      method: "GET",
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile Safari/604.1",
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        ...(sourceUrl ? { Referer: sourceUrl } : {}),
+      },
+      redirect: "manual",
+      signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
+    });
+
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("location");
+      await response.body?.cancel();
+
+      if (!location || attempt === MAX_REDIRECTS) {
+        throw new Error("تعذر الوصول إلى صورة اللوحة");
+      }
+
+      currentUrl = new URL(location, safeUrl).toString();
+      continue;
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`تعذر تحميل صورة اللوحة (${response.status})`);
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+
+    if (!contentType.toLowerCase().startsWith("image/")) {
+      await response.body?.cancel();
+      throw new Error("الرابط لا يحتوي على صورة صالحة");
+    }
+
+    return readImageWithLimit(response);
+  }
+
+  throw new Error("تعذر تحميل صورة اللوحة");
 }
 
 async function loadPanelImageBase64(
@@ -234,39 +343,31 @@ async function loadPanelImageBase64(
   let resolvedUrl = imageUrl;
 
   if (imageUrl.startsWith("/")) {
-    resolvedUrl = `${req.nextUrl.origin}${imageUrl}`;
+    resolvedUrl = new URL(imageUrl, req.nextUrl.origin).toString();
   }
 
-  const res = await fetch(resolvedUrl, {
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile Safari/604.1",
-      Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-      ...(sourceUrl ? { Referer: sourceUrl } : {}),
-    },
-    redirect: "follow",
-    signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
-  });
-
-  if (!res.ok) {
-    throw new Error(`تعذر تحميل صورة اللوحة (${res.status})`);
-  }
-
-  const raw = Buffer.from(await res.arrayBuffer());
+  const raw = await fetchImageSafely(resolvedUrl, sourceUrl);
 
   if (raw.length < 1000) {
     throw new Error("صورة اللوحة فارغة أو غير صالحة");
   }
 
-  const meta = await sharp(raw).metadata();
+  let resized: Buffer;
 
-  const resized = await sharp(raw)
-    .resize({
-      width: meta.width && meta.width > 768 ? 768 : meta.width || 768,
-      withoutEnlargement: true,
+  try {
+    resized = await sharp(raw, {
+      limitInputPixels: 40000000,
     })
-    .jpeg({ quality: 75 })
-    .toBuffer();
+      .rotate()
+      .resize({
+        width: 1024,
+        withoutEnlargement: true,
+      })
+      .jpeg({ quality: 80 })
+      .toBuffer();
+  } catch {
+    throw new Error("تعذر معالجة صورة اللوحة");
+  }
 
   return resized.toString("base64");
 }
@@ -358,6 +459,44 @@ async function callOpenAI(
   return result;
 }
 
+async function callOpenAIPool(
+  keys: string[],
+  base64: string,
+  prompt: string
+): Promise<string> {
+  let lastError = "فشلت ترجمة OpenAI";
+
+  for (const key of keys) {
+    try {
+      return await callOpenAI(key, base64, prompt);
+    } catch (error) {
+      lastError =
+        error instanceof Error ? error.message : "فشل اتصال OpenAI";
+
+      console.error("[Wisal OpenAI]", lastError);
+
+      // لا نكرر الطلب عند أخطاء انتهاء المهلة أو أخطاء الخادم.
+      if (
+        lastError.toLowerCase().includes("invalid api key") ||
+        lastError.includes("Incorrect API key") ||
+        lastError.includes("401")
+      ) {
+        continue;
+      }
+
+      if (
+        lastError.includes("429") ||
+        lastError.toLowerCase().includes("quota") ||
+        lastError.toLowerCase().includes("billing")
+      ) {
+        continue;
+      }
+    }
+  }
+
+  throw new Error(lastError);
+}
+
 async function callGemini(
   pool: AssistantKey[],
   base64: string,
@@ -381,60 +520,81 @@ async function callGemini(
   let lastError = "فشلت ترجمة Gemini";
 
   for (const assistant of sorted) {
+    if (assistant.cooldownUntil > Date.now()) continue;
+
     assistant.inFlight++;
 
     try {
       for (const model of GEMINI_MODELS) {
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${assistant.apiKey}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [
-                {
-                  role: "user",
-                  parts: [
-                    {
-                      inlineData: {
-                        mimeType: "image/jpeg",
-                        data: base64,
+        try {
+          const response = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${assistant.apiKey}`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                contents: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        inlineData: {
+                          mimeType: "image/jpeg",
+                          data: base64,
+                        },
                       },
-                    },
-                    { text: prompt },
-                  ],
+                      { text: prompt },
+                    ],
+                  },
+                ],
+                generationConfig: {
+                  temperature: 0.2,
+                  maxOutputTokens: 3000,
                 },
-              ],
-            }),
-            signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+              }),
+              signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
+            }
+          );
+
+          const data = await response.json().catch(() => ({}));
+
+          if (response.ok) {
+            const result = data?.candidates?.[0]?.content?.parts
+              ?.map((part: { text?: string }) => part?.text || "")
+              .join("\n")
+              .trim();
+
+            if (result) return result;
+
+            lastError = "لم يرجع Gemini نتيجة صالحة";
+            continue;
           }
-        );
 
-        const data = await response.json().catch(() => ({}));
+          lastError =
+            data?.error?.message || `Gemini ${response.status}`;
 
-        if (response.ok) {
-          const text = data?.candidates?.[0]?.content?.parts
-            ?.map((p: { text?: string }) => p?.text || "")
-            .join("\n")
-            .trim();
+          if (response.status === 429) {
+            assistant.cooldownUntil = Date.now() + 30000;
+            break;
+          }
 
-          if (text) return text;
-          lastError = "لم يرجع Gemini نتيجة صالحة";
+          if (response.status === 404) continue;
+
+          if (response.status >= 500) continue;
+
+          // المفتاح غير صالح أو لا يملك صلاحية.
+          if (response.status === 400 || response.status === 403) {
+            break;
+          }
+
+          throw new Error(lastError);
+        } catch (error) {
+          lastError =
+            error instanceof Error ? error.message : "فشل اتصال Gemini";
           continue;
         }
-
-        lastError = data?.error?.message || `Gemini ${response.status}`;
-
-        if (response.status === 429) {
-          assistant.cooldownUntil = Date.now() + 30000;
-          break;
-        }
-
-        if (response.status === 404) continue;
-
-        if (response.status >= 500) continue;
-
-        throw new Error(lastError);
       }
     } finally {
       assistant.inFlight = Math.max(0, assistant.inFlight - 1);
@@ -442,6 +602,86 @@ async function callGemini(
   }
 
   throw new Error(lastError);
+}
+
+function parseBubblesFromResponse(raw: string): BubbleItem[] {
+  const cleaned = raw.replace(/```json|```/gi, "").trim();
+
+  try {
+    const match = cleaned.match(/\[[\s\S]*\]/);
+
+    if (!match) return [];
+
+    const parsed: unknown = JSON.parse(match[0]);
+
+    if (!Array.isArray(parsed)) return [];
+
+    const items: BubbleItem[] = [];
+
+    parsed.forEach((entry: unknown, idx: number) => {
+      if (!entry || typeof entry !== "object") return;
+
+      const obj = entry as Record<string, unknown>;
+
+      const rawText =
+        typeof obj.arabic === "string"
+          ? obj.arabic
+          : typeof obj.translation === "string"
+            ? obj.translation
+            : typeof obj.text === "string"
+              ? obj.text
+              : "";
+
+      const arabic = sanitizeArabic(rawText);
+
+      if (!arabic) return;
+
+      let xPct = 50;
+      let yPct = Math.min(90, 15 + idx * 17);
+      let widthPct = 36;
+      let heightPct = 11;
+
+      if (Array.isArray(obj.box_2d) && obj.box_2d.length >= 4) {
+        const ymin = Number(obj.box_2d[0]);
+        const xmin = Number(obj.box_2d[1]);
+        const ymax = Number(obj.box_2d[2]);
+        const xmax = Number(obj.box_2d[3]);
+
+        if (
+          [ymin, xmin, ymax, xmax].every(Number.isFinite) &&
+          ymax > ymin &&
+          xmax > xmin
+        ) {
+          xPct = clampNum((xmin + xmax) / 20, 5, 95, 50);
+          yPct = clampNum((ymin + ymax) / 20, 5, 95, yPct);
+          widthPct = clampNum((xmax - xmin) / 10, 12, 90, 36);
+          heightPct = clampNum((ymax - ymin) / 10, 5, 35, 11);
+        }
+      } else {
+        xPct = clampNum(obj.xPct ?? obj.x, 5, 95, 50);
+        yPct = clampNum(obj.yPct ?? obj.y, 5, 95, yPct);
+        widthPct = clampNum(obj.widthPct ?? obj.w, 12, 90, 36);
+        heightPct = clampNum(obj.heightPct ?? obj.h, 5, 35, 11);
+      }
+
+      items.push({
+        xPct: Number(xPct.toFixed(1)),
+        yPct: Number(yPct.toFixed(1)),
+        widthPct: Number(widthPct.toFixed(1)),
+        heightPct: Number(heightPct.toFixed(1)),
+        bgTheme: normalizeBgTheme(
+          obj.bgTheme ?? obj.theme ?? obj.background ?? obj.bg
+        ),
+        arabic,
+      });
+    });
+
+    // نحافظ على مواقع الفقاعات التي حددها النموذج.
+    return items;
+  } catch (error) {
+    console.error("[Wisal JSON Parse Error]", error);
+    return [];
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -464,14 +704,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const openAIKey = process.env.OPENAI_API_KEY?.trim();
+    const openAIKeys = getOpenAIKeys();
     const geminiPool = getGeminiPool();
 
-    if (!openAIKey && geminiPool.length === 0) {
+    if (openAIKeys.length === 0 && geminiPool.length === 0) {
       return NextResponse.json(
         {
           error:
-            "لم يتم إعداد مفاتيح الترجمة. أضيفي OPENAI_API_KEY أو GEMINI_API_KEY في إعدادات Railway.",
+            "لم يتم إعداد مفاتيح الترجمة. أضيفي OPENAI_API_KEY أو OPENAI_API_KEY_1 أو GEMINI_API_KEY في إعدادات Railway.",
         },
         { status: 500 }
       );
@@ -480,7 +720,7 @@ export async function POST(req: NextRequest) {
     const base64 = await loadPanelImageBase64(
       req,
       imageUrl,
-      sourceUrl
+      sourceUrl || undefined
     );
 
     const prompt = createPrompt(context);
@@ -488,18 +728,39 @@ export async function POST(req: NextRequest) {
     let rawResult = "";
     let provider = "";
 
-    if (openAIKey) {
+    if (openAIKeys.length > 0) {
       try {
-        rawResult = await callOpenAI(openAIKey, base64, prompt);
+        rawResult = await callOpenAIPool(
+          openAIKeys,
+          base64,
+          prompt
+        );
         provider = "openai";
       } catch (openAIError) {
-        if (geminiPool.length === 0) throw openAIError;
+        console.error(
+          "[Wisal OpenAI Fallback]",
+          openAIError instanceof Error
+            ? openAIError.message
+            : openAIError
+        );
 
-        rawResult = await callGemini(geminiPool, base64, prompt);
+        if (geminiPool.length === 0) {
+          throw openAIError;
+        }
+
+        rawResult = await callGemini(
+          geminiPool,
+          base64,
+          prompt
+        );
         provider = "gemini";
       }
     } else {
-      rawResult = await callGemini(geminiPool, base64, prompt);
+      rawResult = await callGemini(
+        geminiPool,
+        base64,
+        prompt
+      );
       provider = "gemini";
     }
 
@@ -508,22 +769,22 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         bubbles,
-        captions: bubbles.map((b) => b.arabic),
+        captions: bubbles.map((bubble) => bubble.arabic),
         provider,
       },
       { status: 200 }
     );
-  } catch (err) {
+  } catch (error) {
     console.error(
       "[Wisal Translation Error]",
-      err instanceof Error ? err.message : err
+      error instanceof Error ? error.message : error
     );
 
     return NextResponse.json(
       {
         error:
-          err instanceof Error
-            ? err.message
+          error instanceof Error
+            ? error.message
             : "حدث خطأ أثناء ترجمة اللوحة",
       },
       { status: 500 }
